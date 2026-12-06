@@ -5526,7 +5526,7 @@ function tagPreviewWasViewed(item) {
   let library;
   return DartTagPreview.exclusionTokens(item, CatalogLogic)
     .some(token => viewedTokens.has(token) || viewedPending.has(token) ||
-      (library ||= knownLibraryWorkTokens()).has(token));
+      backfillSavedViewHistory.active && (library ||= knownLibraryWorkTokens()).has(token));
 }
 
 async function scanTagPreviewViews(collections, visit, signal) {
@@ -8627,8 +8627,11 @@ function bootstrapApplication() {
     loadContentPreferences(), loadClientState(), loadRecommendationTagPreferences(),
     loadViewedTokens(), artworkActionsController().load()]).then(() => {
     const savedHistory = [recent, likes, bookmarks];
+    backfillSavedViewHistory.active = true;
     if (!restoreSession()) createTab('home', 'Главная');
-    requestAnimationFrame(() => { void backfillSavedViewHistory(savedHistory); });
+    requestAnimationFrame(() => {
+      void backfillSavedViewHistory(savedHistory).finally(() => { backfillSavedViewHistory.active = false; });
+    });
   });
 }
 

@@ -12,7 +12,10 @@ function fixture() {
     selectedRating: () => 'general', defaultSources: ['danbooru', 'rule34'], contentPreferences: {},
     follows: [], isFollowedArtistFeed: () => false, isFollowedArtistHidden: () => false,
     imageLoader: { cached: () => false }, recent: [], tabs: [tab], likes: [], bookmarks: [], itemIndex: new Map(),
-    viewedTokens: new Set(), viewedPending: new Set(), tagPreviewHistory: async () => [] });
+    viewedTokens: new Set(), viewedPending: new Set(), backfillSavedViewHistory: { active: false },
+    tagPreviewHistory: async () => [] });
+  const library = app.indexOf('function knownLibraryWorkTokens(');
+  vm.runInContext(app.slice(library, app.indexOf('\nfunction removeKnownAlias(', library)), context);
   const start = app.indexOf('function tagPreviewScope(');
   vm.runInContext(app.slice(start, app.indexOf('\nasync function tagPreviewHistory(', start)), context);
   const viewed = app.indexOf('async function tagPreviewViewed(');
@@ -54,6 +57,17 @@ test('loaded but unviewed artworks cannot masquerade as viewed; matching dated m
   f.context.tagPreviewHistory = async () => [{ ...cover, tags: ['rain', 'forest'], groupMembers: [cover, seen] }];
   const items = await f.context.tagPreviewViewed('forest', f.scope(), new AbortController().signal);
   assert.deepEqual(Array.from(items, item => item.key), [seen.key]);
+});
+test('tag previews recognize saved history while the startup write is pending', () => {
+  const f = fixture(), saved = work(11), merelyLoaded = work(12);
+  f.context.likes = [saved];
+  f.context.itemIndex.set(merelyLoaded.key, merelyLoaded);
+  f.context.backfillSavedViewHistory.active = true;
+  assert.equal(f.context.tagPreviewWasViewed(saved), true);
+  assert.equal(f.context.tagPreviewWasViewed(merelyLoaded), false);
+  f.context.viewedTokens.add('key:' + saved.key);
+  f.context.backfillSavedViewHistory.active = false;
+  assert.equal(f.context.tagPreviewWasViewed(saved), true);
 });
 test('Favorites batches viewed examples and uses the matching member rather than the group cover', async () => {
   const f = fixture();

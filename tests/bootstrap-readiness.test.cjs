@@ -19,7 +19,7 @@ function fixture() {
     favoritesController: () => ({ loadArtworks: () => jobs.artworks.promise }),
     artworkActionsController: () => ({ load: () => jobs.hidden.promise }),
     favoriteGroupsController: () => ({ load: () => jobs.groups.promise }),
-    likes: [], bookmarks: [], recent: [], backfillSavedViewHistory: () => { calls.push('viewed'); },
+    likes: [], bookmarks: [], recent: [], backfillSavedViewHistory: async () => { calls.push('viewed'); },
     requestAnimationFrame: callback => frames.push(callback),
     restoreSession: () => { calls.push('restore'); return false; },
     createTab: kind => calls.push(kind)
