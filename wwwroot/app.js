@@ -2575,30 +2575,47 @@ async function updateFollowFeed(tab) {
   const version = tab.followVersion, rating = tab.rating;
   const selection = selectedRating(tab);
   const revision = tab.followUpdateRevision || 0;
-  const fallback = () => {
-    const feed = CatalogLogic.buildFollowFeed(tab.followGroups, rating, Number.MAX_SAFE_INTEGER, selection);
-    return { items: CatalogLogic.groupWorks(feed.items), newKeys: feed.newKeys };
-  };
-  const cache = tab.followComputed;
-  const cached = cache?.version === version && cache.rating === rating && cache.selection === selection && cache.revision === revision;
-  let feed = cached
-    ? cache.feed : typeof DartCatalogJobs !== 'undefined'
-    ? await DartCatalogJobs.run('followFeed', [tab.followGroups, rating, selection], fallback) : fallback();
-  if (version !== tab.followVersion || rating !== tab.rating || selection !== selectedRating(tab) || revision !== (tab.followUpdateRevision || 0)) return;
+  const matches = cached => cached?.version === version && cached.rating === rating &&
+    cached.selection === selection && cached.revision === revision;
+  let feed = tab.followComputed?.feed;
+  if (!matches(tab.followComputed)) {
+    const pending = updateFollowFeed.pending ||= new WeakMap();
+    let task = pending.get(tab);
+    if (!matches(task)) {
+      const args = [tab.followGroups, rating, selection];
+      const fallback = () => CatalogLogic.groupFollowFeed(...args);
+      const result = typeof DartCatalogJobs === 'undefined' ? fallback() :
+        DartCatalogJobs.run('followFeed', args, fallback, { followOwner: tab });
+      task = { version, rating, selection, revision, result };
+      pending.set(tab, task);
+    }
+    try { feed = await task.result; }
+    finally { if (pending.get(tab) === task) pending.delete(tab); }
+  }
+  if (tab.artworkDisposed || tab.followController?.signal.aborted || version !== tab.followVersion ||
+      rating !== tab.rating || selection !== selectedRating(tab) || revision !== (tab.followUpdateRevision || 0)) return;
   const completed = tab.followComputed;
   const remembered = completed?.remembered || new WeakSet();
   let records = completed?.records;
-  if (!cached) {
-    const previous = completed?.rating === rating ? records : null;
+  if (matches(completed)) feed = completed.feed;
+  else {
+    const previous = records;
+    const restoredSignatures = updateFollowFeed.restoredSignatures ||= new WeakMap();
     records = new Map();
     let items = feed.items.map(item => {
-      // A worker returns fresh objects for the entire feed after one source
-      // response. Retain unchanged works and their learned metadata so filters,
-      // attribution, curation and the item index keep their warm identities.
-      const signature = JSON.stringify(item), known = previous?.get(item.key);
-      const canonical = known?.signature === signature ? known.item : item;
-      records.set(item.key, { signature, item: canonical });
-      return canonical;
+      const known = previous?.get(item.key);
+      // Sparse worker replies already reuse exact records. A complete reply
+      // after a cache miss can still match the last accepted provider data
+      // and retain a thumbnail, signed URL or other locally enriched field.
+      if (known?.item === item) {
+        records.set(item.key, known);
+        return item;
+      }
+      const signature = restoredSignatures.get(item) ?? JSON.stringify(item);
+      const current = known?.signature === signature ? known : { signature, item };
+      if (current.item !== item) restoredSignatures.set(item, signature);
+      records.set(item.key, current);
+      return current.item;
     });
     if (completed?.feed.items.length === items.length &&
         items.every((item, index) => item === completed.feed.items[index])) items = completed.feed.items;

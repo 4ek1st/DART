@@ -1,7 +1,8 @@
 (function(root) {
   'use strict';
-  let worker, sequence = 0, profileSequence = 0, profile = null;
+  let worker, sequence = 0, profileSequence = 0, followSequence = 0, profile = null;
   const jobs = new Map(), groupedReplies = new Map();
+  const followOwners = new WeakMap(), followReplies = new Map();
   const groupingRevision = items => root.CatalogLogic?.groupingRevision?.(items) || 0;
   const profileRevision = items => root.CatalogLogic?.recommendationInputVersion?.(items) ?? groupingRevision(items);
   const cacheKey = value => typeof value === 'string' && value.length > 0 && value.length <= 80 ? value : '';
@@ -27,40 +28,48 @@
       return true;
     });
   }
-  function remember(key, id, input, inputRevision, value, base, reusedPrefix) {
-    if (groupedReplies.get(key)?.id > id) return;
-    const rowFields = new Array(value.length);
-    for (const [position, index] of reusedPrefix || []) rowFields[position] = base.fields[index];
-    for (let index = 0; index < value.length; index++) rowFields[index] ||= fields(value[index]);
-    groupedReplies.delete(key);
-    groupedReplies.set(key, { id, input, inputRevision, value, rows: [...value], fields: rowFields });
-    while (groupedReplies.size > 4) groupedReplies.delete(groupedReplies.keys().next().value);
+  function remember(job, value, reusedPrefix) {
+    const { cache, key, id, input, inputRevision, base, follow } = job;
+    if (cache.get(key)?.id > id) return;
+    const rows = [...(follow ? value.items : value)];
+    let rowFields;
+    if (!follow) {
+      rowFields = new Array(rows.length);
+      for (const [position, index] of reusedPrefix || []) rowFields[position] = base.fields[index];
+      for (let index = 0; index < rows.length; index++) rowFields[index] ||= fields(rows[index]);
+    }
+    cache.delete(key);
+    // Keep an independent order of the real UI rows. Following intentionally
+    // preserves their locally learned metadata when the provider row matches.
+    cache.set(key, follow ? { id, rows } : { id, input, inputRevision, value, rows, fields: rowFields });
+    while (cache.size > 4) cache.delete(cache.keys().next().value);
   }
   function forget(job) {
-    const current = job.key && groupedReplies.get(job.key);
-    if (current && current.id <= job.id && (!job.base || current.id === job.base.id)) groupedReplies.delete(job.key);
+    const current = job.key && job.cache.get(job.key);
+    if (current && current.id <= job.id && (!job.base || current.id === job.base.id)) job.cache.delete(job.key);
     if (job.profileId !== undefined && profile?.id === job.profileId) profile = null;
   }
   function hydrate(data, job) {
-    const value = data.value;
+    const value = data.value, rows = job.follow ? value?.items : value;
     if (data.reusedPrefix !== undefined) {
       if (!job.key || !job.base || data.groupingCacheKey !== job.key || data.baseReplyId !== job.base.id ||
-          !Array.isArray(value) || !Array.isArray(data.reusedPrefix) || !unchanged(job.base))
+          !Array.isArray(rows) || !Array.isArray(data.reusedPrefix) || !job.follow && !unchanged(job.base))
         throw new Error('Catalog worker grouping base changed');
       const positions = new Set();
       for (const pair of data.reusedPrefix) {
         if (!Array.isArray(pair) || pair.length !== 2) throw new Error('Invalid catalog worker grouping reference');
         const [position, index] = pair;
-        if (!Number.isInteger(position) || !Number.isInteger(index) || position < 0 || position >= value.length ||
-            index < 0 || index >= job.base.value.length || positions.has(position) || value[position] !== null)
+        if (!Number.isInteger(position) || !Number.isInteger(index) || position < 0 || position >= rows.length ||
+            index < 0 || index >= job.base.rows.length || positions.has(position) || rows[position] !== null)
           throw new Error('Invalid catalog worker grouping reference');
-        positions.add(position); value[position] = job.base.value[index];
+        positions.add(position); rows[position] = job.base.rows[index];
       }
     }
     if (job.key) {
-      if (!Array.isArray(value)) throw new Error('Invalid catalog worker grouping result');
+      if (!Array.isArray(rows) || job.follow && Object.prototype.toString.call(value.newKeys) !== '[object Set]')
+        throw new Error('Invalid catalog worker grouping result');
       const keys = new Set();
-      for (const item of value) {
+      for (const item of rows) {
         if (!item || typeof item !== 'object' || typeof item.key !== 'string' || keys.has(item.key))
           throw new Error('Invalid catalog worker grouping result');
         keys.add(item.key);
@@ -74,7 +83,7 @@
       if (!worker) {
         worker = new Worker('/catalog-worker.js');
         const fail = () => {
-          worker?.terminate(); worker = false; profile = null; groupedReplies.clear();
+          worker?.terminate(); worker = false; profile = null; groupedReplies.clear(); followReplies.clear();
           for (const job of jobs.values()) job.reject(new Error('Catalog worker unavailable'));
           jobs.clear();
         };
@@ -86,21 +95,31 @@
             if (data.error) throw new Error(data.error);
             const value = hydrate(data, job);
             const evidenceItems = Array.isArray(value) ? value : value?.items;
-            if (Array.isArray(evidenceItems) && root.CatalogLogic?.restoreGroupingEvidence)
-              root.CatalogLogic.restoreGroupingEvidence(evidenceItems, data.groupingEvidence,
-                new Set((data.reusedPrefix || []).map(pair => pair[0])));
-            if (job.key) remember(job.key, data.id, job.input, job.inputRevision, value, job.base, data.reusedPrefix);
+            if (data.groupingEvidence && Array.isArray(evidenceItems) && root.CatalogLogic?.restoreGroupingEvidence) {
+              const reused = new Set((data.reusedPrefix || []).map(pair => pair[0]));
+              // Following keeps locally learned metadata on unchanged rows.
+              // Its payload contains evidence only for complete replacement rows.
+              if (job.follow)
+                root.CatalogLogic.restoreGroupingEvidence(evidenceItems.filter((_, index) => !reused.has(index)), data.groupingEvidence);
+              else root.CatalogLogic.restoreGroupingEvidence(evidenceItems, data.groupingEvidence, reused);
+            }
+            if (job.key) remember(job, value, data.reusedPrefix);
             job.resolve(value);
           } catch (error) { forget(job); job.reject(error); }
         });
         worker.addEventListener('error', event => { event.preventDefault(); fail(); });
         worker.addEventListener('messageerror', fail);
       }
+      const owner = operation === 'followFeed' && options.followOwner;
+      if (owner && !followOwners.has(owner)) followOwners.set(owner, String(++followSequence));
+      const follow = !!owner;
+      const cache = follow ? followReplies : groupedReplies;
+      const key = follow ? followOwners.get(owner) : operation === 'groupWorks' ? cacheKey(options.cacheKey) : '';
       for (let attempt = 0; attempt < 2; attempt++) {
-        const id = ++sequence, key = operation === 'groupWorks' ? cacheKey(options.cacheKey) : '';
-        const candidate = key && groupedReplies.get(key);
-        const base = !attempt && candidate && candidate.input === options.previousInput && unchanged(candidate) ? candidate : null;
-        if (base) { groupedReplies.delete(key); groupedReplies.set(key, base); }
+        const id = ++sequence, candidate = key && cache.get(key);
+        const base = !attempt && candidate &&
+          (follow || candidate.input === options.previousInput && unchanged(candidate)) ? candidate : null;
+        if (base) { cache.delete(key); cache.set(key, base); }
         const message = { id, operation, args, ...(key ? { groupingCacheKey: key } : {}),
           ...(base ? { baseReplyId: base.id } : {}) };
         let reusedProfile = false;
@@ -115,7 +134,8 @@
         let timer, job;
         try {
           return await new Promise((resolve, reject) => {
-            job = { resolve, reject, key, base, input: args[0], inputRevision: groupingRevision(args[0]), profileId: message.profileId };
+            job = { id, resolve, reject, cache, key, base, follow, input: follow ? null : args[0],
+              inputRevision: follow ? 0 : groupingRevision(args[0]), profileId: message.profileId };
             jobs.set(id, job);
             timer = setTimeout(() => { jobs.delete(id); forget(job); reject(new Error('Catalog worker timeout')); }, 15000);
             worker.postMessage(message);

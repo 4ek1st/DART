@@ -97,8 +97,8 @@ async function scenario(label, appSource, expectRegression = false) {
       globalThis.__releaseEvidence = release; globalThis.__holdEvidence = true;
       globalThis.__heldTasks = []; globalThis.__evidenceReady = 0;
       const run = DartCatalogJobs.run;
-      DartCatalogJobs.run = (operation, args, fallback) => {
-        const task = run(operation, args, fallback);
+      DartCatalogJobs.run = (operation, args, fallback, options) => {
+        const task = run(operation, args, fallback, options);
         if (operation !== 'followFeed' || !__holdEvidence) return task;
         const held = task.then(async result => { __evidenceReady++; await __evidenceGate; return result; });
         __heldTasks.push(held); return held;

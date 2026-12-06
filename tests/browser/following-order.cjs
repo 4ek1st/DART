@@ -99,7 +99,8 @@ async function run() {
   assert.equal(await selected('date').getAttribute('aria-pressed'), 'true');
   const date = [...initial.flat()].sort((a, b) => Date.parse(b.published) - Date.parse(a.published)).map(item => item.key);
   assert.deepEqual(await order(), date, 'Date keeps publication chronology across authors');
-  const panel = page.locator('.follow-filters'), ratings = panel.locator('[data-action="follow-rating"]').first().locator('..');
+  const panel = page.locator('.search-tools').filter({ has: selected('date') });
+  const ratings = panel.locator('[data-action="follow-rating"]').first().locator('..');
   const ordering = page.getByRole('group', { name: 'Following order', exact: true });
   const left = await ratings.boundingBox(), right = await ordering.boundingBox(), container = await panel.boundingBox();
   assert(Math.abs(left.y - right.y) < 3 && right.x >= left.x + left.width, 'Date/Random belongs at the right of the same filter panel');
@@ -144,7 +145,7 @@ async function run() {
 
   await page.setViewportSize({ width: 760, height: 1000 });
   await selected('date').waitFor({ state: 'visible' });
-  const narrow = await page.locator('.follow-filters').boundingBox(), narrowOrder = await ordering.boundingBox();
+  const narrow = await panel.boundingBox(), narrowOrder = await ordering.boundingBox();
   assert(narrowOrder.x >= narrow.x && narrowOrder.x + narrowOrder.width <= narrow.x + narrow.width + 1);
   assert(narrowOrder.y >= narrow.y && narrowOrder.y + narrowOrder.height <= narrow.y + narrow.height + 1);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Narrow window has no horizontal page overflow');
