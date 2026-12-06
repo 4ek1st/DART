@@ -25,3 +25,28 @@ test('committed group changes notify open readers only after a successful respon
  await c.load();assert.equal(commits,1);await c.merge('a','b');assert.equal(commits,2);
  fail=true;await c.ungroup('pack');assert.equal(commits,2);
 });
+
+test('warm artwork layout reuses rows and cover indexes and refreshes learned member identities', async () => {
+  let revision = 0;
+  const c = G.create({
+    request: async () => [{ id: 'pack', keys: ['gelbooru:9', 'danbooru:2'] }],
+    groupingRevision: () => revision,
+    filterMedia: (items, mode) => mode === 'videos' ? items.filter(item => item.video) : items
+  });
+  const items = [work(1), { ...work(2), video: true }, work(3)];
+  await c.load();
+  const first = c.view(items);
+  assert.equal(first.byCover.get('danbooru:2').groupId, 'pack');
+  assert.equal(c.view(items), first);
+  const videos = c.view(items, 'videos');
+  assert.deepEqual(videos.covers, [items[1]]);
+  assert.equal(c.view(items, 'videos'), videos);
+
+  items[0].memberKeys.push('gelbooru:9'); revision++;
+  const learned = c.view(items);
+  assert.notEqual(learned, first);
+  assert.deepEqual(learned.byCover.get('danbooru:1').items, items.slice(0, 2));
+  assert.deepEqual(c.view(items, 'videos').covers, [items[1]]);
+  await c.load();
+  assert.notEqual(c.view(items), learned);
+});

@@ -53,9 +53,19 @@ function probe() {
   };
 }
 
-test('visible Sankaku versions stay grouped after Following rebuilds from source records', async () => {
+test('one thumbnail batch refines each shared Following list once and preserves its grouped versions', async () => {
   const state = probe();
+  const calls = new Map();
+  state.context.CatalogLogic = { ...CatalogLogic, refineGrouping(list, enriched) {
+    assert(!calls.has(list), 'A list must receive one refinement per thumbnail batch');
+    calls.set(list, enriched.length);
+    CatalogLogic.refineGrouping(list, enriched);
+  }};
   await state.loadVisible();
+  assert.equal(calls.size, 0, 'Individual image callbacks do not refine entire lists');
+  state.context.flushCardEvidence();
+  assert.equal(calls.size, 3);
+  assert.equal(calls.get(state.tab.followGroups[0].items), samples.length);
   assert.equal(CatalogLogic.groupWorks(state.tab.items).length, 2);
   assert.equal(CatalogLogic.groupWorks(state.tab.followGroups.flatMap(group => group.items)).length, 2);
   assert.equal(CatalogLogic.groupWorks(state.tab.followComputed.feed.items).length, 2);
@@ -72,9 +82,19 @@ test('Following thumbnail evidence is saved once after a visible batch and survi
   assert.equal(CatalogLogic.groupWorks(state.writes[0].groups.flatMap(group => group.items)).length, 2);
 });
 
+test('a late thumbnail update does not apply to a replacement file for the same post', async () => {
+  const state = probe(), [item] = state.tab.items, [replacement] = state.tab.followGroups[0].items;
+  await state.loadVisible();
+  replacement.thumbnail = 'https://example.test/another-thumbnail.jpg';
+  state.context.flushCardEvidence();
+  assert(item.visualHash);
+  assert.equal(replacement.visualHash, undefined);
+});
+
 test('cached Following evidence also applies to a fresh provider response without downloading its thumbnails', async () => {
   const state = probe();
   await state.loadVisible();
+  state.context.flushCardEvidence();
   state.context.visualFingerprintValues.clear();
   const cached = JSON.parse(JSON.stringify(state.tab.followGroups.flatMap(group => group.items)));
   state.context.addCatalogVisualHashes(cached);

@@ -17,8 +17,28 @@
       if(!shown.has(row.item)){rows.push(row);shown.add(row.item);}}
     return rows;
   }
-  function create({request,changed=()=>{},committed=()=>{},toast=()=>{}}) {
+  function create({request,changed=()=>{},committed=()=>{},toast=()=>{},
+    groupingRevision = () => 0, filterMedia = items => items}) {
     let groups=[],revision=0,pending=false,error=false,loading=null;
+    const views = new WeakMap();
+    function view(items, media) {
+      const mode = media === 'images' || media === 'videos' ? media : 'all';
+      const evidence = groupingRevision(items);
+      let cache = views.get(items);
+      if (cache?.groups !== groups || cache.evidence !== evidence || cache.length !== items.length) {
+        cache = { groups, evidence, length: items.length, modes: {} };
+        views.set(items, cache);
+      }
+      if (cache.modes[mode]) return cache.modes[mode];
+      const rows = layout(filterMedia(items, mode), groups);
+      const covers = [], byCover = new Map(), byGroup = new Map();
+      for (const row of rows) {
+        covers.push(row.item);
+        byCover.set(row.item.key, row);
+        if (row.groupId) byGroup.set(row.groupId, row);
+      }
+      return cache.modes[mode] = { rows, covers, byCover, byGroup };
+    }
     function valid(value){return Array.isArray(value)&&value.every(group=>typeof group?.id==='string'&&Array.isArray(group.keys)&&group.keys.every(key=>typeof key==='string'));}
     async function load(){
       if(loading)return loading;
@@ -35,7 +55,7 @@
       }catch{toast('Could not save the group. Your Favorites were kept.');return false;}
       finally{pending=false;revision++;changed();}
     }
-    return{load,groups:()=>groups,layout:items=>layout(items,groups),
+    return{load,groups:()=>groups,layout:items=>view(items).rows,view,
       merge:(fromKey,toKey)=>!fromKey||!toKey||fromKey===toKey?Promise.resolve(false):update({fromKey,toKey}),
       ungroup:ungroupId=>update({ungroupId}),get pending(){return pending;},get error(){return error;}};
   }

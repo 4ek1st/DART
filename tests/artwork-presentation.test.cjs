@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm'), Logic = require('../wwwroot/catalog-logic.js');
 const Navigation = require('../wwwroot/artwork-navigation.js');
-const app = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8');
+const app = fs.readFileSync(process.env.DART_ARTWORK_PRESENTATION_APP || require.resolve('../wwwroot/app.js'), 'utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
 function fixture(snapshot) {
   const context = vm.createContext({ CatalogLogic: Logic, detailImageDeduper: { unique: values => values } });
@@ -132,6 +132,50 @@ test('a full 100-image gallery normalizes file identities in bounded work while 
   assert.deepEqual(plain(f.context.galleryImages(incoming, f.route)), images);
   assert(normalizations <= images.length * 8,
     `100-image route presentation performed ${normalizations} URL normalizations`);
+});
+
+test('rendering a large mixed gallery prepares its media once and keeps the selected video poster', () => {
+  const image = index => `https://example.test/forest-${index}.jpg`;
+  const clip = index => `https://example.test/clouds-${index}.webm`;
+  const images = Array.from({ length: 100 }, (_, index) => index % 10 === 5 ? clip(index) : image(index));
+  const cover = 'https://example.test/poster.jpg';
+  const item = { ...old, images, imageRecords: [], thumbnail: cover };
+  const tab = { item }, f = fixture([item]);
+  tab.artworkRoute = { ...f.route, engine: { sync() {} }, source: {} };
+  const empty = () => '';
+  Object.assign(f.context, {
+    artworkActionsController: () => ({ isHidden: () => false }),
+    rememberItem: value => value, contentPreferences: {}, selectCreatorWorks: () => [],
+    imageLoader: { cached() {} }, viewerPreferences: {}, names: {},
+    escapeHtml: String, workAuthorContextData: empty, formatDate: empty, ratingLabel: empty,
+    savedWorkButton: empty, artworkMoreButton: empty, renderArtworkTags: empty,
+    renderParticipantProfiles: empty, renderFeedFilters: empty, renderRelatedTail: empty, skeletons: empty
+  });
+  let mediaReads = 0, urlKeys = 0;
+  f.context.CatalogLogic = { ...Logic, artworkMedia(value) {
+    if (value === item) mediaReads++;
+    return Logic.artworkMedia(value);
+  }, mediaCacheKey(value) { urlKeys++; return Logic.mediaCacheKey(value); } };
+  const block = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)));
+  vm.runInContext(block('function renderDetail(', '\nfunction renderParticipantProfiles(') +
+    block('function renderDetailImage(', '\nfunction rememberImageDimensions('), f.context);
+  const markup = f.context.renderDetail(tab);
+  assert.equal((markup.match(/class="detail-image"/g) || []).length, 90);
+  assert.equal((markup.match(/class="detail-video"/g) || []).length, 10);
+  assert.match(markup, /data-image-url="https:\/\/example\.test\/forest-0\.jpg" data-preview-url="https:\/\/example\.test\/forest-0\.jpg"/);
+  assert(markup.includes(`poster="/api/image?url=${encodeURIComponent(cover)}"`));
+  assert(mediaReads <= 3, `one gallery drew from ${mediaReads} whole-gallery media reads`);
+  assert(urlKeys <= 750, `one gallery normalized ${urlKeys} media keys`);
+});
+
+test('an earlier renewed URL takes priority over an equally fresh hashed mirror', () => {
+  const stale = 'https://s.sankakucomplex.com/data/neutral.jpg?e=1&m=old';
+  const fresh = stale.replace('e=1&m=old', 'e=4102444800&m=fresh');
+  const mirror = 'https://example.test/other.jpg';
+  const original = { ...old, images: [stale], imageRecords: [{ url: stale, hash: 'a'.repeat(32) }] };
+  const f = fixture([original]), incoming = { ...original, images: [fresh, mirror], imageRecords: [
+    { url: fresh }, { url: mirror, hash: 'a'.repeat(32) }] };
+  assert.equal(f.media(incoming, stale).preview, fresh);
 });
 
 test('late evidence merging two rendered slots preserves the earlier slot even when the later source becomes canonical', () => {

@@ -78,3 +78,35 @@ test('Favorite entities preserve unchanged complete source reference and publish
     assert.equal(f.tab.items.find(item => item.key === replacement.key).thumbnail, replacement.thumbnail);
   } finally { c.dispose(); }
 });
+
+test('warm Favorite artwork grids reuse eligibility and refresh on visibility, rating, or a new saved snapshot', async () => {
+  const works = Array.from({ length: 3500 }, (_, index) => ({ ...work(index), rating: index % 2 ? 'g' : 'e' }));
+  let published = works, visits = 0, hidden = new Set(), preferences = {}, revision = 0;
+  const tab = { favoriteType: 'artwork', rating: 'all' };
+  const c = Favorites.create({
+    request: async () => published, allowed: item => { visits++; return !hidden.has(item.key); },
+    getPreferences: () => preferences, visibilityRevision: () => revision, renderArtworks: () => ''
+  });
+  try {
+    await c.loadArtworks();
+    c.render(tab);
+    const first = tab.items;
+    for (let i = 0; i < 10; i++) c.render(tab);
+    assert.equal(tab.items, first);
+    assert.equal(visits, published.length, 'warm paints should not test the entire library again');
+    hidden = new Set([works[1].key]); revision++;
+    c.render(tab);
+    assert.equal(tab.items.some(item => item.key === works[1].key), false);
+    tab.rating = 'general';
+    c.render(tab);
+    assert(tab.items.every(item => item.rating === 'g'));
+    hidden = new Set([works[3].key]); preferences = {};
+    c.render(tab);
+    assert.equal(tab.items.some(item => item.key === works[3].key), false);
+    assert.equal(tab.items.some(item => item.key === works[1].key), true);
+    published = [...works.slice(0, -1), { ...works.at(-1), title: 'Updated artwork' }];
+    await c.loadArtworks(true);
+    c.render(tab);
+    assert.equal(tab.items.at(-1).title, 'Updated artwork');
+  } finally { c.dispose(); }
+});

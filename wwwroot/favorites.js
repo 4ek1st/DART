@@ -188,6 +188,7 @@
     let outboxSequence = 0;
     let lastKinds = {};
     let artworks = [], artworkLoaded = false, artworkLoading = null, artworkRevision = 0, artworkSaving = Promise.resolve();
+    let artworkViews = null;
     let tagsLoaded = false, tagsLoading = null, collectionGeneration = 0;
     let membershipItems = null, membership = new Set();
     const pendingArtworks = new Map();
@@ -297,7 +298,14 @@
     }
     function invalidateCollections() {
       collectionGeneration++; artworkRevision++; manualRevision++;
-      tagsLoaded = false; artworkLoaded = false; optimistic.clear(); mark();
+      tagsLoaded = false; artworkLoaded = false; artworkViews = null; membershipItems = null; optimistic.clear(); mark();
+    }
+
+    function invalidateArtworkViews() {
+      if (artworkViews) for (const { items } of artworkViews.ratings.values())
+        root.CatalogLogic?.invalidateGrouping?.(items);
+      artworkViews = null;
+      membershipItems = null;
     }
 
     async function toggleArtwork(item) {
@@ -521,6 +529,19 @@
       return values;
     }
     const button = (action, label, attrs = '') => `<button type="button" data-action="favorites-${action}" ${attrs}>${label}</button>`;
+    function visibleArtworks(rating) {
+      const groupingRevision = root.CatalogLogic?.groupingRevision;
+      const key = [artworks, artworks.length, groupingRevision?.(artworks),
+        deps.getPreferences?.(), deps.visibilityRevision?.()];
+      if (!artworkViews || key.some((value, index) => artworkViews.key[index] !== value))
+        artworkViews = { key, ratings: new Map() };
+      const cached = artworkViews.ratings.get(rating);
+      if (cached && cached.revision === groupingRevision?.(cached.items)) return cached.items;
+      const visible = artworks.filter(item => ratingMatches(item, rating) && allowed(item));
+      artworkViews.ratings.set(rating, { items: visible, revision: groupingRevision?.(visible) });
+      return visible;
+    }
+
     function render(tab) {
       const type = tab.favoriteType || 'character', origin = tab.favoriteOrigin || 'mine';
       const rating = type === 'artwork' ? deps.effectiveRating?.(tab) || tab.rating || 'all' : 'all';
@@ -528,7 +549,7 @@
       const evidenceLoading = type !== 'artwork' && tab.favoriteEvidenceLoading;
       const loading = tab.favoriteLoading || evidenceLoading;
       const error = tab.favoriteError || (type !== 'artwork' ? tab.favoriteEvidenceError : '');
-      if (type === 'artwork') tab.items = artworks.filter(item => ratingMatches(item, rating) && allowed(item));
+      if (type === 'artwork') tab.items = visibleArtworks(rating);
       else {
         let source = entitySources.get(tab);
         if (source?.cards !== values) {
@@ -609,7 +630,7 @@
       }
       return false;
     }
-    return { load, render, handle, add, toggle, cards, invalidate: mark, invalidateCollections, loadTags, loadArtworks, toggleArtwork, isArtworkFavorite, outboxSnapshot, restoreOutbox,
+    return { load, render, handle, add, toggle, cards, invalidate: mark, invalidateCollections, invalidateArtworkViews, loadTags, loadArtworks, toggleArtwork, isArtworkFavorite, outboxSnapshot, restoreOutbox,
       artworks:()=>artworks, isArtworkPending: item => pendingArtworks.has(item?.key),
       record: item => enqueue(item, false), metadata: item => enqueue(item, true), flush,
       dispose() { disposed = true; cancelPreviewJob(); if (timer !== null) unschedule(timer); timer = null; } };

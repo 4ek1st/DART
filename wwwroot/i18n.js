@@ -3,6 +3,8 @@
   const languages = ['en', 'ru', 'de'];
   let language = 'en';
   const originals = new WeakMap();
+  const translatedPlain = new Map();
+  const protectedSubtree = 'script, style, textarea, code, pre, [data-no-i18n], .tag-chip';
   const aliases = new Map();
   const canonical = new Map();
   messages.forEach(row => { if (!canonical.has(row[0])) canonical.set(row[0], row); });
@@ -39,6 +41,7 @@
     }
     const target = languages.indexOf(language), exact = aliases.get(text.trim());
     if (exact) return text.replace(text.trim(), exact[target]);
+    if (translatedPlain.has(text)) return translatedPlain.get(text);
     let result = '';
     for (let index = 0; index < text.length;) {
       let node = trie, match, end = index;
@@ -52,24 +55,37 @@
       if (match) { result += match[target]; index = end; }
       else result += text[index++];
     }
+    if (text.length <= 512) {
+      if (translatedPlain.size >= 2048) translatedPlain.delete(translatedPlain.keys().next().value);
+      translatedPlain.set(text, result);
+    }
     return result;
   }
   function apply(node, key, read, write, literals) {
     const current = read();
     const saved = originals.get(node) || {};
     const previous = saved[key];
+    if (previous?.language === language && current === previous.rendered &&
+        previous.literalValue === literals) return;
     const raw = previous && current === previous.rendered ? previous.raw : current;
-    const rendered = translate(raw, literals);
-    saved[key] = { raw, rendered }; originals.set(node, saved);
+    let protectedText;
+    if (literals) {
+      try { protectedText = JSON.parse(literals); } catch {}
+    }
+    const rendered = translate(raw, Array.isArray(protectedText) ? protectedText : []);
+    saved[key] = { raw, rendered, language, literalValue: literals }; originals.set(node, saved);
     if (current !== rendered) write(rendered);
   }
   function translateTree(tree) {
     if (!root.document || !tree) return;
-    const walker = root.document.createTreeWalker(tree, 1 | 4);
+    if ((tree.nodeType === 1 ? tree : tree.parentElement)?.closest(protectedSubtree)) return;
+    const walker = root.document.createTreeWalker(tree, 1 | 4, {
+      acceptNode: node => node.nodeType === 1 && node.matches(protectedSubtree) ? 2 : 1
+    });
     const visit = node => {
-      const element = node.nodeType === 1 ? node : node.parentElement;
-      if (element?.closest('script, style, textarea, code, pre, [data-no-i18n], .tag-chip')) return;
       if (node.nodeType === 3) {
+        if (!node.nodeValue.trim()) return;
+        const element = node.parentElement;
         if (element?.closest('.tag-link[data-query], [data-catalog-name]')) return;
         if (element?.closest('.card-title, .detail-meta h1, .profile-head h1') &&
             !/^\s*Работа #|^\s*Artwork #|^\s*Werk #/.test(node.nodeValue)) return;
@@ -78,9 +94,7 @@
         apply(node, 'text', () => node.nodeValue, value => { node.nodeValue = value; });
       }
       else if (node.nodeType === 1) {
-        let literals = [];
-        try { literals = JSON.parse(node.getAttribute('data-i18n-keep') || '[]'); } catch {}
-        if (!Array.isArray(literals)) literals = [];
+        const literals = node.getAttribute('data-i18n-keep');
         for (const attribute of ['title', 'placeholder', 'aria-label'])
           if (node.hasAttribute(attribute)) apply(node, attribute,
             () => node.getAttribute(attribute), value => node.setAttribute(attribute, value), literals);
@@ -90,7 +104,9 @@
     while (walker.nextNode()) visit(walker.currentNode);
   }
   function setLanguage(value, persist = true) {
-    language = languages.includes(value) ? value : 'en';
+    const next = languages.includes(value) ? value : 'en';
+    if (language !== next) translatedPlain.clear();
+    language = next;
     if (root.document) {
       root.document.documentElement.lang = language;
       translateTree(root.document.body);
@@ -111,8 +127,15 @@
         if (record.type === 'childList') for (const node of record.addedNodes) changed.add(node);
         else changed.add(record.target);
       }
-      for (const node of changed) translateTree(node);
+      for (const node of changed) {
+        // A reconciled subtree can also contain targets for later attribute
+        // and text mutations in the same batch. Walk each branch once.
+        if (!root.document.body.contains(node)) continue;
+        let parent = node.parentNode;
+        while (parent && !changed.has(parent)) parent = parent.parentNode;
+        if (!parent) translateTree(node);
+      }
     }).observe(root.document.body, { subtree: true, childList: true, characterData: true,
-      attributes: true, attributeFilter: ['title', 'placeholder', 'aria-label'] });
+      attributes: true, attributeFilter: ['title', 'placeholder', 'aria-label', 'data-i18n-keep'] });
   }
 })(typeof window !== 'undefined' ? window : globalThis);

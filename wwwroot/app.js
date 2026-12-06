@@ -435,6 +435,8 @@ async function catalogThumbnailFingerprint(url, signal) {
 }
 
 let cardFingerprintTimer;
+let cardEvidenceTimer;
+const pendingCardEvidence = new Map();
 async function rememberCardFingerprint(img) {
   const card = img.closest?.('.card[data-work-key]');
   const item = card && itemIndex.get(card.dataset.workKey);
@@ -444,39 +446,31 @@ async function rememberCardFingerprint(img) {
   img.dataset.fingerprintPending = 'true';
   // Always decode through the same ImageBitmap path: DOM image downscaling
   // can produce different hashes even from identical cached bytes.
-  const fingerprint = await catalogThumbnailFingerprint(item.thumbnail);
+  const thumbnail = item.thumbnail;
+  const fingerprint = await catalogThumbnailFingerprint(thumbnail);
   delete img.dataset.fingerprintPending;
-  if (!fingerprint) return;
+  const identity = CatalogLogic.mediaCacheKey(thumbnail);
+  if (!fingerprint || identity !== CatalogLogic.mediaCacheKey(item.thumbnail)) return;
   const update = { visualHash: fingerprint.hash, visualPHash: fingerprint.perceptualHash,
     visualAspectRatio: fingerprint.aspectRatio,
     ...(fingerprint.layout ? { visualLayout: fingerprint.layout } : {}) };
-  publishCardEvidence(item, update, img);
+  publishCardEvidence(item, update, img, identity);
 }
 
-function publishCardEvidence(item, update, img) {
+function publishCardEvidence(item, update, img, thumbnailIdentity) {
   Object.assign(item, update);
-  // Old saved works gain evidence from thumbnails that are already visible;
-  // opening Liked must not download the whole saved collection up front.
-  // Following rebuilds from provider records and a worker-result cache. Keep
-  // the evidence in those backing records too, so the next arriving page
-  // cannot split already recognized versions back into separate cards.
-  const lists = new Set([likes, bookmarks, recent, ...tabs.flatMap(tab => [
-    tab.items, tab.related, tab.creatorWorks, tab.followComputed?.feed?.items,
-    ...(tab.followGroups || []).map(group => group.items)
-  ])]);
-  for (const list of lists) {
-    if (!Array.isArray(list)) continue;
-    const enriched = [];
-    for (const candidate of list) if (candidate.key === item.key) {
-      Object.assign(candidate, update); enriched.push(candidate);
-    }
-    if (enriched.length) CatalogLogic.refineGrouping(list, enriched);
-  }
+  let pending = pendingCardEvidence.get(item.key);
+  if (!pending) pendingCardEvidence.set(item.key, pending = {});
+  if (thumbnailIdentity) pending.thumbnail = { identity: thumbnailIdentity, update };
+  else pending.videoSamples = update.videoSamples;
+  if (cardEvidenceTimer === undefined)
+    cardEvidenceTimer = setTimeout(flushCardEvidence, 24);
   if (!img.isConnected) return;
   clearTimeout(cardFingerprintTimer);
   const tab = currentTab();
   cardFingerprintTimer = setTimeout(() => {
     if (currentTab() !== tab) return;
+    flushCardEvidence();
     const bounds = main.getBoundingClientRect();
     const anchor = [...main.querySelectorAll('.card[data-work-key]')]
       .find(node => node.getBoundingClientRect().bottom > bounds.top);
@@ -487,6 +481,41 @@ function publishCardEvidence(item, update, img) {
     if (next && top !== undefined) main.scrollTop += next.getBoundingClientRect().top - top;
     if (tab.kind === 'follows') saveFollowPreview(tab, tab.followVersion);
   }, 120);
+}
+
+function flushCardEvidence() {
+  clearTimeout(cardEvidenceTimer);
+  cardEvidenceTimer = undefined;
+  if (!pendingCardEvidence.size) return;
+  // Old saved works gain evidence from thumbnails that are already visible;
+  // opening Liked must not download the whole saved collection up front.
+  // Apply a decoded batch in one pass over the shared backing lists. Following
+  // needs the evidence in both raw records and worker results.
+  const lists = new Set([likes, bookmarks, recent, ...tabs.flatMap(tab => [
+    tab.items, tab.related, tab.creatorWorks, tab.followComputed?.feed?.items,
+    ...(tab.followGroups || []).map(group => group.items)
+  ])]);
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    const enriched = [];
+    for (const candidate of list) {
+      const evidence = pendingCardEvidence.get(candidate.key);
+      if (!evidence) continue;
+      const { thumbnail, videoSamples } = evidence;
+      const matchesThumbnail = thumbnail && thumbnail.identity === CatalogLogic.mediaCacheKey(candidate.thumbnail);
+      const matchingSamples = videoSamples?.filter(sample =>
+        candidate.images?.some(url => CatalogLogic.mediaCacheKey(url) === sample.url));
+      if (matchesThumbnail) Object.assign(candidate, thumbnail.update);
+      if (matchingSamples?.length) {
+        const samples = new Map((candidate.videoSamples || []).map(sample => [sample.url, sample]));
+        for (const sample of matchingSamples) samples.set(sample.url, sample);
+        candidate.videoSamples = [...samples.values()].slice(-20);
+      }
+      if (matchesThumbnail || matchingSamples?.length) enriched.push(candidate);
+    }
+    if (enriched.length) CatalogLogic.refineGrouping(list, enriched);
+  }
+  pendingCardEvidence.clear();
 }
 
 function addCatalogVisualHashes(items, signal) {
@@ -1676,7 +1705,7 @@ function favoritesController() {
     getRecent: () => recent, getKnown: favoritesKnownWorks, getLiked: recommendationLikedWorks,
     analyze: (liked, preferences, options) => analyzeArtworkCollection(liked, preferences, [], options),
     getTagPreferences: () => recommendationTagPreferences, effectiveRating: selectedRating,
-    getPreferences: () => contentPreferences, visibilityRevision:()=>artworkActionsController.instance?.revision || 0,
+    getPreferences: () => contentPreferences, visibilityRevision: () => artworkActionsController.instance?.items(),
     emptyRating:emptyNsfwRatingsMessage,
     getActiveTab: currentTab, outboxChanged: () => { void saveSession(); },
     workTokens: item => CatalogLogic.workHistoryTokens(item),
@@ -1694,18 +1723,26 @@ function favoritesController() {
 
 function favoriteGroupsController() {
   return favoriteGroupsController.instance ||= DartFavoriteGroups.create({request,toast,
+    groupingRevision: CatalogLogic.groupingRevision, filterMedia: CatalogLogic.filterSearchMedia,
     committed:()=>reconcileFavoriteGroupRoutes(),
     changed:()=>{if(['favorites','detail'].includes(currentTab()?.kind))render();}});
 }
 
 function reconcileFavoriteGroupRoutes() {
   if(!favoriteGroupsController.instance||!favoritesController.instance)return;
-  const all=favoritesController().artworks(),groups=favoriteGroupsController().layout(all);
+  let all, groups;
   for(const route of artworkRoutes){
     const source=route.source;if(source.kind!=='favorites'||source.favoriteType!=='artwork')continue;
     const current=route.engine.items[route.engine.state.index];if(!current)continue;
+    all ??= favoritesController().artworks();
+    groups ??= favoriteGroupsController().view(all).byGroup;
+    if (!groups.size && !source.manualFavoriteGroup) continue;
     const allowed=item=>!artworkActionsController().isHidden(item)&&!CatalogLogic.isWorkHidden(item,contentPreferences)&&CatalogLogic.matchesRating(item,selectedRating(source))&&CatalogLogic.matchesSearchMedia(item,route.searchMedia);
-    const pack=groups.find(row=>row.groupId&&row.items.some(item=>CatalogLogic.sameWork(item,current)));
+    let pack;
+    for (const row of groups.values()) if (row.items.some(item => CatalogLogic.sameWork(item, current))) {
+      pack = row;
+      break;
+    }
     if(!pack&&!source.manualFavoriteGroup)continue;
     const items=(pack?pack.items:all).filter(allowed);
     if(pack?.groupId===source.manualFavoriteGroup&&items.length===source.items.length&&items.every((item,i)=>item.key===source.items[i].key)){
@@ -1721,22 +1758,26 @@ function reconcileFavoriteGroupRoutes() {
 
 function renderFavoriteArtworkGrid(items) {
   const tab = currentTab(), groups = favoriteGroupsController();
-  const rows = groups.layout(CatalogLogic.filterSearchMedia(items, tab?.searchMedia));
-  if(tab)tab.favoriteGroupCards=new Map(rows.map(row=>[row.item.key,row]));
+  const { covers, byCover } = groups.view(items, tab?.searchMedia);
+  if(tab)tab.favoriteGroupCards=byCover;
   return `<p class="settings-hint">Drag one artwork onto another to group them. Right-click for group actions.</p>
     ${groups.error?'<p class="error" role="alert">Groups could not be loaded. <button class="inline-retry" data-action="favorite-groups-retry">Try again</button></p>':''}
     ${groups.pending?'<p class="settings-hint" role="status">Saving group…</p>':''}
-    ${renderGrid(rows.map(row=>row.item),'favorites-artworks',new Set(),true)}`;
+    ${renderGrid(covers,'favorites-artworks',new Set(),true)}`;
 }
 
 function favoriteGroupFor(item, source=currentTab()) {
   const tab=source?.kind==='detail'?source.artworkRoute?.source:source;
-  if(tab?.manualFavoriteGroup)return favoriteGroupsController().layout(favoritesController().artworks()).find(row=>row.groupId===tab.manualFavoriteGroup&&row.items.some(work=>CatalogLogic.sameWork(work,item)))||null;
+  if (tab?.manualFavoriteGroup) {
+    const row = favoriteGroupsController().view(favoritesController().artworks()).byGroup.get(tab.manualFavoriteGroup);
+    return row?.items.some(work => CatalogLogic.sameWork(work, item)) ? row : null;
+  }
   if(tab?.kind!=='favorites'||tab.favoriteType!=='artwork')return null;
   const visible = tab.favoriteGroupCards;
   if (visible) return visible.get(item.key)?.groupId ? visible.get(item.key) : null;
-  const items = CatalogLogic.filterSearchMedia(tab.items || [], tab.searchMedia);
-  return favoriteGroupsController().layout(items).find(row=>row.groupId&&row.items.some(work=>CatalogLogic.sameWork(work,item)))||null;
+  for (const row of favoriteGroupsController().view(tab.items || [], tab.searchMedia).byGroup.values())
+    if (row.items.some(work => CatalogLogic.sameWork(work, item))) return row;
+  return null;
 }
 
 function openFavoriteGroupPicker(item, trigger) {
@@ -3698,8 +3739,9 @@ function artworkSourceItems(route) {
 
 function artworkRouteMedia(route, item, selectedUrl = '') {
   const media = CatalogLogic.artworkMedia(item);
+  const mediaPreview = media.images.find(CatalogLogic.videoMimeType) || media.images[0] || item.thumbnail || '';
   if (!route?.presentation) return { ...media, thumbnail: item.thumbnail || '',
-    preview: selectedUrl || CatalogLogic.previewMedia(item), selectedOwned: true };
+    preview: selectedUrl || mediaPreview, selectedOwned: true };
   if (!route.presentationOrder) {
     route.presentationOrder = new WeakMap(); route.presentationNext = 0;
     for (const entry of route.presentation.values()) if (!route.presentationOrder.has(entry))
@@ -3737,37 +3779,62 @@ function artworkRouteMedia(route, item, selectedUrl = '') {
   // order by exact file identity, including renewed signatures and mirrors.
   const known = new Map((item.imageRecords || []).map(record => [record.url, record]));
   const canonical = new Map(media.imageRecords.map(record => [CatalogLogic.mediaCacheKey(record.url), record]));
-  const owned = (item.images || []).map(url => ({ ...(
-    known.get(url) || canonical.get(CatalogLogic.mediaCacheKey(url)) ||
-    CatalogLogic.artworkMedia({ images: [url], contentHash: item.images.length === 1 ? item.contentHash : '' }).imageRecords[0]), url }));
+  const owned = new Map(), byKey = new Map(), byHash = new Map();
+  for (const [index, url] of (item.images || []).entries()) {
+    const record = { ...(known.get(url) || canonical.get(CatalogLogic.mediaCacheKey(url)) ||
+      CatalogLogic.artworkMedia({ images: [url], contentHash: item.images.length === 1 ? item.contentHash : '' }).imageRecords[0]), url };
+    const candidate = { record, index, expired: CatalogLogic.signedMediaExpired(url) };
+    if (!owned.has(url)) owned.set(url, record);
+    const { key, hash } = identity(record);
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(candidate);
+    const best = hash && byHash.get(hash);
+    if (hash && (!best || best.expired && !candidate.expired)) byHash.set(hash, candidate);
+  }
   const current = record => {
-    const candidates = owned.filter(candidate => matches(record, candidate));
-    return candidates.find(candidate => !CatalogLogic.signedMediaExpired(candidate.url)) || candidates[0];
+    if (!record) return;
+    const { key, hash } = identity(record);
+    let best = hash ? byHash.get(hash) : null;
+    for (const candidate of byKey.get(key) || []) {
+      if (!matches(record, candidate.record)) continue;
+      if (!best || (candidate.expired === best.expired ? candidate.index < best.index : !candidate.expired))
+        best = candidate;
+      if (!candidate.expired) break;
+    }
+    return best?.record;
   };
-  const ordered = [];
+  const ordered = [], orderedKeys = new Map(), orderedHashes = new Set();
   for (const record of [...displayed.imageRecords, ...media.imageRecords]) {
     const fresh = current(record);
-    if (fresh && !ordered.some(previous => matches(previous, fresh))) ordered.push(fresh);
+    if (!fresh) continue;
+    const { key, hash } = identity(fresh);
+    const hashes = orderedKeys.get(key);
+    if (hash && orderedHashes.has(hash) || hashes && (!hash || hashes.has('') || hashes.has(hash))) continue;
+    if (!hashes) orderedKeys.set(key, new Set());
+    orderedKeys.get(key).add(hash);
+    if (hash) orderedHashes.add(hash);
+    ordered.push(fresh);
   }
-  const describe = url => displayed.imageRecords.find(record => record.url === url) ||
-    owned.find(record => record.url === url) || CatalogLogic.artworkMedia({ images: [url] }).imageRecords[0];
-  const retained = current(describe(displayed.preview));
-  const requested = selectedUrl && current(describe(selectedUrl));
+  const displayedRecords = new Map(displayed.imageRecords.map(record => [record.url, record]));
+  const resolve = url => current(displayedRecords.get(url) || owned.get(url) ||
+    CatalogLogic.artworkMedia({ images: [url] }).imageRecords[0]);
+  const retained = displayed.preview && resolve(displayed.preview);
+  const requested = selectedUrl && resolve(selectedUrl);
   const fallback = ordered.find(record => CatalogLogic.videoMimeType(record.url)) || ordered[0];
   const selected = requested || retained || fallback;
-  let thumbnail = '';
   const thumbs = [item.thumbnail, ...(item.groupMembers || []).map(member => member.thumbnail)].filter(Boolean);
-  if (selected && retained && matches(selected, retained)) {
-    thumbnail = thumbs.find(url => CatalogLogic.mediaCacheKey(url) === CatalogLogic.mediaCacheKey(displayed.thumbnail) &&
-      !CatalogLogic.signedMediaExpired(url)) || '';
-  }
-  if (!thumbnail && selected) {
-    const first = media.imageRecords.find(record => record.url === CatalogLogic.previewMedia(item));
-    if (matches(selected, first)) thumbnail = item.thumbnail || '';
-  }
-  thumbnail ||= selected?.url || item.thumbnail || '';
+  const displayedThumbnailKey = CatalogLogic.mediaCacheKey(displayed.thumbnail);
+  const retainedThumbnail = retained
+    ? thumbs.find(url => CatalogLogic.mediaCacheKey(url) === displayedThumbnailKey &&
+      !CatalogLogic.signedMediaExpired(url)) || ''
+    : '';
+  const first = media.imageRecords.find(record => record.url === mediaPreview);
+  const thumbnailFor = record => matches(record, retained) && retainedThumbnail ||
+    matches(record, first) && item.thumbnail || record?.url || item.thumbnail || '';
+  const thumbnail = thumbnailFor(selected);
   return { images: ordered.map(record => record.url), imageRecords: ordered, thumbnail,
-    preview: selected?.url || thumbnail, selectedOwned: !selectedUrl || !!requested };
+    preview: selected?.url || thumbnail, selectedOwned: !selectedUrl || !!requested,
+    thumbnailFor: url => thumbnailFor(resolve(url) || retained || fallback) };
 }
 
 function artworkSourceHasMore(route) {
@@ -3946,7 +4013,7 @@ function warmArtworkRoute(route) {
   const mediaWarming = new Map();
   const warmMedia = item => {
     const shown = route.presentation ? artworkRouteMedia(route, item) : { thumbnail: item.thumbnail };
-    const full = galleryImages(item, route).find(media => !CatalogLogic.videoMimeType(media));
+    const full = galleryImages(item, route, shown).find(media => !CatalogLogic.videoMimeType(media));
     return Promise.allSettled([...new Set([shown.thumbnail, full].filter(Boolean))].map(url => {
       if (CatalogLogic.signedMediaExpired(url) && !imageLoader.cached(url)) return;
       const key = CatalogLogic.mediaCacheKey(url);
@@ -6324,7 +6391,8 @@ function renderDetail(tab) {
   tab.artworkRoute?.engine.sync();
   if (CatalogLogic.isWorkHidden(item, contentPreferences))
     return `<div class="content"><div class="empty feature-empty">Эта работа скрыта фильтрами содержимого. <button class="inline-retry" data-action="content-settings">Изменить фильтры</button></div></div>`;
-  const images = galleryImages(item, tab.artworkRoute);
+  const presentation = tab.artworkRoute?.presentation && artworkRouteMedia(tab.artworkRoute, item);
+  const images = galleryImages(item, tab.artworkRoute, presentation);
   const tags = CatalogLogic.artworkTags(item, tab.searchQuery);
   const visibleTags = tab.showAllTags ? tags : tags.slice(0, 40);
   const visibleCreatorWorks = selectCreatorWorks(item, tab.creatorCandidates || tab.creatorWorks || [], tab);
@@ -6338,7 +6406,7 @@ function renderDetail(tab) {
   const sourceLabel = [...new Set(CatalogLogic.workSources(item).map(record => names[record.source]))]
     .join(' · ') || names[item.source] || item.source;
   return `<div class="content"><div class="detail-layout">
-    <div>${tab.detailAccessMessage || item.requiresAuthentication ? `<div class="source-notice source-warning"><span>${escapeHtml(tab.detailAccessMessage || (settings.hasSankakuSession ? 'Для этой работы Sankaku требуется дополнительный доступ аккаунта на сайте.' : item.accessMessage))}</span><button data-action="sankaku-auth">${settings.hasSankakuSession ? 'Аккаунт Sankaku' : 'Авторизуйтесь'}</button></div>` : ''}${images.length ? `<div class="artwork-stage">${images.map((url, index) => renderDetailImage(item, url, index, tab.artworkRoute)).join('')}</div>` : ''}
+    <div>${tab.detailAccessMessage || item.requiresAuthentication ? `<div class="source-notice source-warning"><span>${escapeHtml(tab.detailAccessMessage || (settings.hasSankakuSession ? 'Для этой работы Sankaku требуется дополнительный доступ аккаунта на сайте.' : item.accessMessage))}</span><button data-action="sankaku-auth">${settings.hasSankakuSession ? 'Аккаунт Sankaku' : 'Авторизуйтесь'}</button></div>` : ''}${images.length ? `<div class="artwork-stage">${images.map((url, index) => renderDetailImage(item, url, index, tab.artworkRoute, presentation)).join('')}</div>` : ''}
       <div class="detail-meta"><h1>${escapeHtml(item.title)}</h1>
         <div class="muted">${escapeHtml(sourceLabel)} · ${escapeHtml(formatDate(item.published))}${item.rating ? ` · <span${ratingLabel(item.rating) === 'Q' ? ' title="Questionable — пограничный контент"' : ''}>${escapeHtml(ratingLabel(item.rating))}</span>` : ''}</div>
         <div class="detail-actions">${savedWorkButton(item, 'bookmarks', true)}${savedWorkButton(item, 'likes', true)}
@@ -6400,9 +6468,12 @@ function renderArtworkTags(tab, tags, visibleTags) {
   }).join('')}${tags.length > 40 ? `<button class="tag-link tag-more" data-action="detail-tags-more">${tab.showAllTags ? 'Свернуть теги' : `Ещё ${tags.length - 40} тегов`}</button>` : ''}</div>`;
 }
 
-function renderDetailImage(item, url, index, route = null) {
-  const thumbnail = route?.presentation ? artworkRouteMedia(route, item, url).thumbnail : item.thumbnail;
-  if (CatalogLogic.videoMimeType(url)) {
+function renderDetailImage(item, url, index, route = null, presentation = null) {
+  const video = CatalogLogic.videoMimeType(url);
+  const thumbnail = (video || index === 0)
+    ? presentation?.thumbnailFor(url) ?? (route?.presentation ? artworkRouteMedia(route, item, url).thumbnail : item.thumbnail)
+    : '';
+  if (video) {
     const poster = thumbnail && !CatalogLogic.videoMimeType(thumbnail)
       ? `/api/image?url=${encodeURIComponent(thumbnail)}` : '';
     return `<div class="detail-video"><video data-video-url="${escapeHtml(url)}" data-video-identity="${escapeHtml(item.key + "|" + CatalogLogic.mediaCacheKey(url))}" src="/api/video?url=${encodeURIComponent(url)}"${poster ? ` poster="${escapeHtml(poster)}"` : ''} controls autoplay${viewerPreferences.videoSound ? "" : " muted"} loop playsinline preload="metadata" aria-label="${escapeHtml(item.title)}"></video><span class="video-fail" role="status">Видео не удалось воспроизвести. Попробуйте ещё раз или откройте запись на сайте.</span></div>`;
@@ -6498,9 +6569,9 @@ const detailImageDeduper = {
   }
 };
 
-function galleryImages(item, route = null) {
+function galleryImages(item, route = null, presentation = null) {
   return item.images?.length ? detailImageDeduper.unique(route?.presentation
-    ? artworkRouteMedia(route, item).images : CatalogLogic.artworkMedia(item).images)
+    ? (presentation || artworkRouteMedia(route, item)).images : CatalogLogic.artworkMedia(item).images)
     : item.thumbnail ? [item.thumbnail] : [];
 }
 
@@ -6778,7 +6849,8 @@ const sankakuMediaRecovery = {
     return entry.promise;
   },
   apply(detail) {
-    const lists = [likes, bookmarks, recent, ...tabs.flatMap(tab =>
+    const savedFavorites = typeof favoritesController === 'function' ? favoritesController.instance : null;
+    const lists = [likes, bookmarks, recent, savedFavorites?.artworks(), ...tabs.flatMap(tab =>
       [tab.items, tab.related, tab.creatorWorks, tab.creatorCandidates])];
     const items = new Set([...itemIndex.values(), ...lists.filter(Array.isArray).flat(),
       ...tabs.map(tab => tab.item), quickPreviewWork].filter(Boolean));
@@ -6787,6 +6859,7 @@ const sankakuMediaRecovery = {
       if (updated !== item) Object.assign(item, updated);
     }
     for (const list of lists) CatalogLogic.invalidateGrouping(list);
+    savedFavorites?.invalidateArtworkViews();
   },
   async recover(images, url, signal) {
     if (CatalogLogic.mediaCacheKey(url) === url || signal.aborted) return '';

@@ -66,7 +66,80 @@ internal static class SavedWorksReadCostFixtureTests
         var durable = JsonNode.Parse(File.ReadAllText(file))!;
         Expect(durable["likes"]!.AsArray().Count == 2048 && durable["likes"]![0]!["futureMetadata"]!["retained"]!.GetValue<string>().Length == 1024 &&
             durable["likes"]![1]!["id"]!.GetValue<string>() == "1", "Metadata refresh lost unknown fields, membership or order");
+        OwnedLookupFixture(Path.Combine(directory, "ownership"));
         Console.WriteLine("Saved-work detail/idempotent read cost and failed metadata write isolation: PASS");
+    }
+
+    private static void OwnedLookupFixture(string directory)
+    {
+        const string key = "sankaku:7392";
+        const string hash = "abcd1234abcd1234abcd1234abcd1234";
+        const string conflict = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        Directory.CreateDirectory(directory);
+        var file = Path.Combine(directory, "saved-works-v1.json");
+        var likes = new JsonArray(Enumerable.Range(0, 3500).Select(index => (JsonNode)new JsonObject
+        {
+            ["key"] = "danbooru:" + index, ["id"] = index.ToString(), ["source"] = "danbooru"
+        }).ToArray());
+        var group = likes[3499]!.AsObject();
+        group["memberKeys"] = new JsonArray(key, "sankaku:8855", "sankaku:8877");
+        group["contentHash"] = conflict;
+        group["groupMembers"] = new JsonArray(new JsonObject
+        {
+            ["key"] = "sankaku:8855", ["id"] = "8855", ["source"] = "sankaku", ["contentHash"] = hash,
+            ["groupMembers"] = new JsonArray(new JsonObject
+            {
+                ["key"] = "sankaku:8877", ["id"] = "8877", ["source"] = "sankaku", ["contentHash"] = hash
+            })
+        });
+        group["imageRecords"] = new JsonArray(new JsonObject { ["owner"] = key, ["hash"] = hash.ToUpperInvariant() });
+        File.WriteAllText(file, new JsonObject
+        {
+            ["schemaVersion"] = 1, ["likes"] = likes,
+            ["bookmarks"] = new JsonArray(new JsonObject
+            {
+                ["key"] = "sankaku:9877", ["id"] = "9877", ["source"] = "sankaku", ["memberKeys"] = new JsonArray("sankaku:9866")
+            })
+        }.ToJsonString());
+
+        var store = new LocalStore(directory);
+        string Lookup(string id) => store.GetSavedSankakuHash(id);
+        Expect(Lookup("7392") == hash && Lookup("8855") == hash && Lookup("8877") == hash &&
+            Lookup("9866") == "" && Lookup("4393") == "", "Only exact owned media and legacy descendants may supply a hash");
+        var absent = new CatalogItem { Source = "sankaku", Id = "4393", Key = "sankaku:4393" };
+        Action warmed = () =>
+        {
+            if (Lookup("7392") != hash || store.RefreshSavedMetadata(absent))
+                throw new Exception("Saved ownership lookup changed while testing a warm read");
+        };
+        warmed();
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var index = 0; index < 12; index++) warmed();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Expect(allocated < 200_000, $"Repeated hash/detail lookups traversed the whole library ({allocated / 12} bytes per pair)");
+
+        var writer = new LocalStore(directory);
+        var duplicate = new CatalogItem { Source = "sankaku", Id = "7392", Key = key, ContentHash = conflict };
+        Expect(writer.ToggleBookmark(duplicate) && Lookup("7392") == "",
+            "An external write did not invalidate the saved ownership index or detect conflicting hashes");
+        Expect(!writer.ToggleBookmark(duplicate) && Lookup("7392") == hash,
+            "An external removal left the saved ownership index stale");
+        var child = new CatalogItem { Source = "sankaku", Id = "8855", Key = "sankaku:8855", ContentHash = conflict };
+        Expect(store.RefreshSavedMetadata(child) && Lookup("8855") == conflict,
+            "A nested saved metadata update did not publish its new content hash");
+        Expect(Lookup("8877") == hash, "A nested metadata update changed an adjacent owner's hash");
+        var savedStore = new SavedWorksStore(directory);
+        Expect(savedStore.GetOwnedContentHash("sankaku", "7392") == hash, "Initial exact owner lookup failed");
+        const string replacementOwner = "sankaku:7393";
+        Expect(savedStore.RefreshOwnedMediaMetadata(duplicate, saved =>
+        {
+            saved["imageRecords"]![0]!["owner"] = replacementOwner;
+            return true;
+        }), "An exact owned record was not found for metadata refresh");
+        Expect(savedStore.GetOwnedContentHash("sankaku", "7392") == "" &&
+            savedStore.GetOwnedContentHash("sankaku", "7393") == hash,
+            "An owner change did not invalidate the index while the saved row remained in place");
+        Console.WriteLine($"Saved ownership lookup: {allocated / 12} bytes per warmed hash/detail pair with 3,500 likes");
     }
 
     private static void BoundedAllocation(Action action, string message)

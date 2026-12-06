@@ -23,6 +23,7 @@ internal sealed class SavedWorksStore
     private string revision = Guid.NewGuid().ToString("N");
     private readonly ConditionalWeakTable<JsonObject, RecordSnapshot> recordSnapshots = new();
     private readonly ConditionalWeakTable<JsonArray, byte[]> responseSnapshots = new();
+    private readonly ConditionalWeakTable<JsonArray, Dictionary<string, List<int>>> ownedRecordPositions = new();
     private readonly Dictionary<string, IdentityIndex> identityIndexes = new(StringComparer.Ordinal);
     private sealed class RecordSnapshot(CatalogItem item)
     {
@@ -123,36 +124,73 @@ internal sealed class SavedWorksStore
         var state = CloneState(current);
         items = (JsonArray)state[collection]!;
         responseSnapshots.Remove(items);
+        ownedRecordPositions.Remove(items);
         foreach (var index in existing.Reverse()) items.RemoveAt(index);
         if (existing.Length == 0) items.Insert(0, JsonSerializer.SerializeToNode(item, Json));
         Write(state);
         return new(existing.Length == 0, previousRevision, revision);
     }
 
-    // Read the validated cached JSON, without materializing the entire saved library for
-    // each visible card. A group representative's hash belongs only to that representative.
+    // A group representative's hash belongs only to that representative. The
+    // index finds candidates; the saved post and its exact media still prove ownership.
     internal string GetOwnedContentHash(string source, string id)
     {
-        using var fileLock = AcquireLock();var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var fileLock = AcquireLock();
+        var current = Read();
+        var key = source + ":" + id;
+        var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var collection in new[] { "likes", "bookmarks" })
-            foreach (var saved in ((JsonArray)Read()[collection]!).OfType<JsonObject>())
+        {
+            var items = (JsonArray)current[collection]!;
+            foreach (var index in OwnedPositions(items, key))
             {
-                Collect(saved, 0);if (hashes.Count > 1) return "";
+                Collect(items[index]!.AsObject(), 0);
+                if (hashes.Count > 1) return "";
             }
+        }
         return hashes.Count == 1 ? hashes.Single() : "";
         void Collect(JsonObject saved, int depth)
         {
-            var direct = SavedText(saved, "key") == source + ":" + id &&
+            var direct = SavedText(saved, "key") == key &&
                 SavedText(saved, "source") == source && SavedText(saved, "id") == id;
             var contentHash = direct ? SavedText(saved, "contentHash") : "";
             if (ValidContentHash(contentHash)) hashes.Add(contentHash.ToLowerInvariant());
             else if (saved["imageRecords"] is JsonArray records)
-                foreach (var record in records.OfType<JsonObject>().Where(record => SavedText(record, "owner") == source + ":" + id))
+                foreach (var record in records.OfType<JsonObject>().Where(record => SavedText(record, "owner") == key))
                 { var hash = SavedText(record, "hash");if (ValidContentHash(hash)) hashes.Add(hash.ToLowerInvariant()); }
             if (depth < 2 && saved["groupMembers"] is JsonArray members)
                 foreach (var member in members.OfType<JsonObject>()) Collect(member, depth + 1);
         }
     }
+
+    private IEnumerable<int> OwnedPositions(JsonArray items, string key) =>
+        ownedRecordPositions.GetValue(items, BuildOwnedPositions).TryGetValue(key, out var positions)
+            ? positions : [];
+
+    private Dictionary<string, List<int>> BuildOwnedPositions(JsonArray items)
+    {
+        var result = new Dictionary<string, List<int>>(items.Count, StringComparer.Ordinal);
+        for (var index = 0; index < items.Count; index++)
+            foreach (var key in OwnedKeys(Record(items[index]!.AsObject()).Item))
+            {
+                if (!result.TryGetValue(key, out var positions)) result[key] = positions = [];
+                if (positions.Count == 0 || positions[^1] != index) positions.Add(index);
+            }
+        return result;
+    }
+
+    private static IEnumerable<string> OwnedKeys(CatalogItem item, int depth = 0)
+    {
+        if (item.Key is { Length: > 0 } key) yield return key;
+        if (item.ImageRecords is { } records)
+            foreach (var record in records)
+                if (record?.Owner is { Length: > 0 } owner) yield return owner;
+        if (depth < 2 && item.GroupMembers is { } members)
+            foreach (var member in members)
+                if (member is not null)
+                    foreach (var owner in OwnedKeys(member, depth + 1)) yield return owner;
+    }
+
     private static string SavedText(JsonObject value, string name) => value[name] is JsonValue text && text.TryGetValue<string>(out var result) ? result : "";
     private static bool ValidContentHash(string value) => value.Length == 32 && value.All(Uri.IsHexDigit);
     internal static bool OwnsMediaRecord(JsonObject saved, string key) => saved["imageRecords"] is JsonArray records &&
@@ -172,7 +210,7 @@ internal sealed class SavedWorksStore
         foreach (var collection in new[] { "likes", "bookmarks" })
         {
             var items = (JsonArray)current[collection]!;
-            for (var index = 0; index < items.Count; index++)
+            foreach (var index in OwnedPositions(items, item.Key))
             {
                 if (items[index] is not JsonObject saved || !(
                     saved["key"]?.GetValue<string>() == item.Key &&
@@ -187,8 +225,13 @@ internal sealed class SavedWorksStore
                 var refreshed = saved.DeepClone().AsObject();
                 if (!update(refreshed)) continue;
                 state ??= CloneState(current);
-                responseSnapshots.Remove((JsonArray)state[collection]!);
-                ((JsonArray)state[collection]!)[index] = refreshed;
+                var updated = (JsonArray)state[collection]!;
+                responseSnapshots.Remove(updated);
+                // Credits and renewed media URLs do not change positions.
+                // Recheck touched records so a real owner change never reuses a stale index.
+                if (!OwnedKeys(Record(saved).Item).SequenceEqual(OwnedKeys(Record(refreshed).Item), StringComparer.Ordinal))
+                    ownedRecordPositions.Remove(updated);
+                updated[index] = refreshed;
             }
         }
         // The revision tracks membership. Refreshing the same saved artwork's
@@ -229,6 +272,7 @@ internal sealed class SavedWorksStore
                 // split member. Only matching, still-saved groups are replaced.
                 var ordered = groups.OrderByDescending(group => Keys(group).Contains(expected.Key)).ToArray();
                 responseSnapshots.Remove(items);
+                ownedRecordPositions.Remove(items);
                 items.RemoveAt(index);
                 for (var offset = 0; offset < ordered.Length; offset++)
                 {
@@ -410,6 +454,7 @@ internal sealed class SavedWorksStore
                 if (before[index] is JsonObject old && after[index] is JsonObject next &&
                     recordSnapshots.TryGetValue(old, out var snapshot)) recordSnapshots.Add(next, snapshot);
             if (responseSnapshots.TryGetValue(before, out var response)) responseSnapshots.Add(after, response);
+            if (ownedRecordPositions.TryGetValue(before, out var positions)) ownedRecordPositions.Add(after, positions);
         }
         return copy;
     }

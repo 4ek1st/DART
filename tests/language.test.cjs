@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const messages = require('../wwwroot/locales.js');
 const I18n = require('../wwwroot/i18n.js');
 
@@ -45,4 +47,45 @@ test('catalog identifiers, tags, URLs and user entered strings are not rewritten
     assert.equal(I18n.translate('#ai-assisted'), '#ai-assisted');
   }
   I18n.setLanguage('en');
+});
+
+test('translation batches visit a new card once and respect a changed language and protected title', () => {
+  const attr = { title: 'Открыть Search', 'data-i18n-keep': '["Search"]' };
+  let titleReads = 0, notify;
+  const makeNode = (parentNode, protectedElement = false) => ({
+    nodeType: 1, parentNode, parentElement: parentNode, children: [],
+    matches: () => protectedElement,
+    closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector); },
+    hasAttribute: () => false, getAttribute: () => null
+  });
+  const body = makeNode(null), card = makeNode(body), button = makeNode(card), ignored = makeNode(card, true);
+  body.children.push(card); card.children.push(button, ignored);
+  button.hasAttribute = name => Object.hasOwn(attr, name);
+  button.getAttribute = name => { if (name === 'title') titleReads++; return attr[name] || null; };
+  button.setAttribute = (name, value) => { attr[name] = value; };
+  ignored.getAttribute = () => assert.fail('Protected subtrees must be pruned');
+  const document = { body, documentElement: {},
+    createTreeWalker(node, _mask, filter) {
+      function* walk(parent) {
+        for (const child of parent.children) {
+          if (filter.acceptNode(child) !== 1) continue;
+          yield child; yield* walk(child);
+        }
+      }
+      const nodes = walk(node);
+      return { nextNode() { return this.currentNode = nodes.next().value; } };
+    } };
+  body.contains = node => { while (node && node !== body) node = node.parentNode; return node === body; };
+  const window = { document, DartMessages: messages, localStorage: { getItem: () => 'en', setItem() {} },
+    MutationObserver: class { constructor(callback) { notify = callback; } observe() {} } };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../wwwroot/i18n.js'), 'utf8'), { window });
+  titleReads = 0;
+  notify([{ type: 'childList', addedNodes: [card] }, { type: 'attributes', target: button }]);
+  assert.equal(titleReads, 1);
+  assert.equal(attr.title, 'Open Search');
+  window.DartI18n.setLanguage('de');
+  assert.equal(attr.title, 'Öffnen Search');
+  attr['data-i18n-keep'] = '[]';
+  notify([{ type: 'attributes', target: button }]);
+  assert.notEqual(attr.title, 'Öffnen Search', 'Metadata changes invalidate the last translated value');
 });
