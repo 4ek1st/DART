@@ -253,6 +253,7 @@ test('subscription source failures use one small status icon and do not fill the
   const helperEnd = source.indexOf('\nasync function requestFollowSource(', helperStart);
   const render = vm.runInNewContext(source.slice(helperStart, helperEnd) +
     source.slice(start, end) + '\nrenderFollows', {
+    CatalogLogic,
     follows: [{ key: 'danbooru::artist', source: 'danbooru', artistId: 'artist', name: 'Artist' }],
     settings: { hasApiKey: true }, names: { rule34: 'Rule34' },
     escapeHtml: value => String(value), renderGrid: () => '<grid>', skeletons: () => '<skeletons>'

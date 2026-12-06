@@ -160,7 +160,8 @@ let sankakuLoginError = '';
 const sourceKeyHint = source =>
   source === 'gelbooru' && !settings.hasApiKey ||
     source === 'rule34' && !settings.hasRule34ApiKey ? ' · нужен ключ' : '';
-const searchMediaLookahead = 4;
+const searchMediaLookahead = 2;
+const catalogMediaViews = new WeakMap();
 let recent = [];
 let viewedTokens = new Set();
 const viewedPending = new Set();
@@ -304,6 +305,7 @@ function catalogRequestSources(path) {
 
 function clearCatalogResponses() {
   request.catalogCache?.clear();
+  clearCatalogResponses.revision = (clearCatalogResponses.revision || 0) + 1;
   tagPreviewController.instance?.clear();
   tagPreviewHistory.cache?.clear();
   tagPreviewHistory.retryAt = 0;
@@ -588,7 +590,7 @@ function captureClientState() {
     searchQuery: tab.kind === 'detail' ? tab.searchQuery || '' : undefined,
     selectedSources: tab.selectedSources, rating: tab.rating || 'general',
     sort: CatalogLogic.catalogSort(tab), feed: tab.feed || 'illustrations',
-    searchMedia: tab.kind === 'search' && tab.searchMedia ? CatalogLogic.normalizeSearchMedia(tab.searchMedia) : undefined,
+    searchMedia: tab.searchMedia,
     item: tab.kind === 'detail' ? tab.item : undefined,
     profileRef: tab.kind === 'profile' ? tab.profileRef : undefined,
     settingsSection: tab.kind === 'settings' ? tab.settingsSection || 'content' : undefined,
@@ -729,7 +731,7 @@ function restoreSession() {
       selectedSources,
       rating: ['general', 'explicit', 'all'].includes(saved.rating) ? saved.rating : 'general',
       sort: CatalogLogic.catalogSort(saved),
-      ...(saved.kind === 'search' && saved.searchMedia ? { searchMedia: saved.searchMedia } : {}),
+      ...(saved.searchMedia ? { searchMedia: saved.searchMedia } : {}),
       feed: 'illustrations',
       item: saved.item?.key ? rememberItem(saved.item) : saved.item,
       profileRef: saved.profileRef,
@@ -1195,7 +1197,7 @@ function curationContext() {
   return value;
 }
 
-async function loadSearch(tab, append = false, retryFailed = false, retrySources = null) {
+async function loadSearch(tab, append = false, retryFailed = false, retrySources = null, initialItems = null) {
   const alive = () => findTab(tab.id) === tab || tab.artworkDetached && !tab.artworkDisposed;
   if (!alive() || append && (!retryFailed &&
       (tab.hasMore === false || tab.loadError))) return;
@@ -1211,12 +1213,14 @@ async function loadSearch(tab, append = false, retryFailed = false, retrySources
   if (!append) {
     tab.artworkGeneration = (tab.artworkGeneration || 0) + 1;
     delete tab.resumePrefetchAt;
-    tab.page = 0; tab.items = []; tab.errors = {}; tab.hasMore = true;
+    tab.page = 0; tab.items = initialItems || []; tab.errors = {}; tab.hasMore = true;
     delete tab.curationViews;
     tab.loadError = false;
-    tab.virtualState = {};
-    tab.retainedFeedWorks = new Map();
-    delete tab.retainedFeedHeights;
+    if (!initialItems) {
+      tab.virtualState = {};
+      tab.retainedFeedWorks = new Map();
+      delete tab.retainedFeedHeights;
+    }
     delete tab.expiredFeedWorks;
     delete tab.expiredFeedTokens;
     tab.searchPageStats = {};
@@ -1239,83 +1243,161 @@ async function loadSearch(tab, append = false, retryFailed = false, retrySources
     await Promise.all([...pages.pending.values()].map(job => job.promise));
     return;
   }
-  const requestedPages = Object.fromEntries(sources.map(source =>
-    [source, tab.sourcePages[source]]));
-  if (activeId === tab.id) render();
   const query = tab.query || '';
   const searchMedia = tab.searchMedia;
-  let matchedMedia = false, progressedMedia = false;
-  let published = append;
-  const receive = (response, batch) => {
+  let matchedMedia = false, emptyMediaPages = 0;
+  let paintFrame = null;
+  const paint = () => {
+    if (activeId !== tab.id || !pages.current()) return;
+    if (!searchMedia) { render(); return; }
+    // Consecutive responses share one DOM update. A ready result still
+    // appears on the next frame even if another provider is blocked.
+    if (paintFrame !== null) return;
+    paintFrame = requestAnimationFrame(() => {
+      paintFrame = null;
+      if (activeId === tab.id && pages.current()) render();
+    });
+  };
+  if (searchMedia || initialItems) paint();
+  else if (activeId === tab.id) render();
+  const receive = (response, source, requestedPage) => {
     if (!alive() || version !== tab.requestVersion || controller.signal.aborted) return;
     if (searchMedia) {
-      progressedMedia ||= batch.some(source => response.hasMoreSources?.includes(source) && !response.errors?.[source]);
       matchedMedia ||= (response.items || []).some(item => CatalogLogic.matchesSearchMedia(item, searchMedia));
     }
-    const merged = published ? [...tab.items, ...(response.items || [])] : response.items || [];
-    published = true;
-    tab.items = [...new Map(merged.map(item => [item.key, item])).values()];
+    if (response.items?.length) {
+      // Reuse a settled page's grouping when a typed response repeats the
+      // exact original record. A new URL or new metadata must still publish.
+      const merged = new Map(tab.items.map(item => [item.key, item]));
+      let changed = false;
+      for (const item of response.items) {
+        const warm = merged.get(item.key);
+        if (initialItems?.length && warm && JSON.stringify(warm) === JSON.stringify(item)) continue;
+        merged.set(item.key, item);
+        changed = true;
+      }
+      if (changed) tab.items = [...merged.values()];
+    }
     const errors = { ...tab.errors };
     delete errors.network;
-    for (const source of batch) {
-      if (response.errors?.[source] || response.notices?.[source])
-        errors[source] = response.errors?.[source] || response.notices[source];
-      else delete errors[source];
-      tab.sourceRetryAt ||= {};
-      tab.sourceServerRetryAt ||= {};
-      if (response.errors?.[source]) {
-        const server = response.retryAt?.[source];
-        if (Number.isFinite(server) && server > 0) tab.sourceServerRetryAt[source] = server;
-        else delete tab.sourceServerRetryAt[source];
-        tab.sourceRetryAt[source] = Number.isFinite(server) && server > 0 ? server :
-          /HTTP 401|user id|api key|ключ API|авторизуйтесь/i.test(response.errors[source])
-            ? Infinity : Date.now() + 15000;
-      } else { delete tab.sourceRetryAt[source]; delete tab.sourceServerRetryAt[source]; }
-    }
+    if (response.errors?.[source] || response.notices?.[source])
+      errors[source] = response.errors?.[source] || response.notices[source];
+    else delete errors[source];
+    tab.sourceRetryAt ||= {};
+    tab.sourceServerRetryAt ||= {};
+    if (response.errors?.[source]) {
+      const server = response.retryAt?.[source];
+      if (Number.isFinite(server) && server > 0) tab.sourceServerRetryAt[source] = server;
+      else delete tab.sourceServerRetryAt[source];
+      tab.sourceRetryAt[source] = Number.isFinite(server) && server > 0 ? server :
+        /HTTP 401|user id|api key|ключ API|авторизуйтесь/i.test(response.errors[source])
+          ? Infinity : Date.now() + 15000;
+    } else { delete tab.sourceRetryAt[source]; delete tab.sourceServerRetryAt[source]; }
     tab.errors = errors;
-    if (batch.includes('rule34')) tab.rule34RetryAt = response.retryAt?.rule34 || 0;
-    const pages = Object.fromEntries(batch.map(source => [source, requestedPages[source]]));
+    if (source === 'rule34') tab.rule34RetryAt = response.retryAt?.rule34 || 0;
     tab.searchPageStats = CatalogLogic.rememberSearchPageStats(tab.searchPageStats,
-      response.sourceStats, pages, response.errors);
+      response.sourceStats, { [source]: requestedPage }, response.errors);
     const progress = CatalogLogic.advanceSearchSources(tab.sourcePages,
-      tab.pausedSources, batch, response);
+      tab.pausedSources, [source], response);
     tab.sourcePages = progress.pages;
     tab.pausedSources = progress.paused;
-    tab.page = Math.max(tab.page, ...Object.values(pages));
+    tab.page = Math.max(tab.page, requestedPage);
     tab.hasMore = Object.keys(tab.sourcePages).some(source => !tab.pausedSources[source]);
     tab.loadError = false;
     rememberItems(response.items || []);
-    if (activeId === tab.id) render();
+    paint();
     if (typeof scheduleRule34Recovery === 'function') scheduleRule34Recovery(tab);
   };
-  const fetchBatch = async batch => {
-    const page = Math.min(...batch.map(source => requestedPages[source]));
-    const params = new URLSearchParams({ q: query, page: String(page),
-      pages: batch.map(source => `${source}:${requestedPages[source]}`).join(','),
-      sources: batch.join(','), rating: tab.rating || 'general',
-      sort: tab.sort || 'recent', kind: tab.feed || 'illustrations' });
-    try {
-      receive(await request(`/api/search?${params}`, { signal: controller.signal }), batch);
-    } catch (error) {
-      if (error.name === 'AbortError' || version !== tab.requestVersion ||
-          controller.signal.aborted) return;
-      receive({ items: [],
-        errors: Object.fromEntries(batch.map(source =>
-          [source, error.message || 'Источник сейчас недоступен. Повторите запрос позже.'])),
-        retryAt: Object.fromEntries(batch.map(source => [source, error.retryAt])) }, batch);
+  const fetchSource = async source => {
+    // A provider with an empty media page can advance while another provider
+    // is still responding. Its page job owns the cursor for both requests.
+    const limit = searchMedia && !retryFailed && !initialItems?.length ? searchMediaLookahead : 1;
+    for (let scanned = 0; scanned < limit && pages.current(); scanned++) {
+      const page = tab.sourcePages[source];
+      const params = new URLSearchParams({ q: query, page: String(page),
+        sources: source, rating: tab.rating || 'general',
+        sort: tab.sort || 'recent', kind: tab.feed || 'illustrations' });
+      if (searchMedia) params.set('media', searchMedia);
+      try {
+        receive(await request(`/api/search?${params}`, { signal: controller.signal }), source, page);
+      } catch (error) {
+        if (error.name === 'AbortError' || !pages.current()) return;
+        receive({ items: [],
+          errors: { [source]: error.message || 'Источник сейчас недоступен. Повторите запрос позже.' },
+          retryAt: { [source]: error.retryAt } }, source, page);
+      }
+      if (matchedMedia || tab.pausedSources[source] || tab.sourcePages[source] !== page + 1) return;
+      emptyMediaPages = Math.max(emptyMediaPages, scanned + 1);
     }
   };
   try {
-    await Promise.all(sources.map(source => pages.run(source, () => fetchBatch([source]))));
+    await Promise.all(sources.map(source => pages.run(source, () => fetchSource(source))));
   } finally {
-    if (version === tab.requestVersion) {
+    if (pages.current()) {
       tab.loading = pages.pending.size > 0;
-      if (searchMedia && searchMedia === tab.searchMedia && (matchedMedia || progressedMedia))
-        tab.searchMediaEmptyPages = matchedMedia ? 0 : (tab.searchMediaEmptyPages || 0) + 1;
-      if (activeId === tab.id) render();
+      if (searchMedia && searchMedia === tab.searchMedia && (matchedMedia || emptyMediaPages))
+        tab.searchMediaEmptyPages = matchedMedia ? 0 : (tab.searchMediaEmptyPages || 0) + emptyMediaPages;
+      paint();
       if (typeof scheduleRule34Recovery === 'function') scheduleRule34Recovery(tab);
     }
   }
+}
+
+function changeFeedMedia(tab, media) {
+  const previous = CatalogLogic.normalizeSearchMedia(tab.searchMedia);
+  if (media === previous || tab.kind === 'favorites' && tab.favoriteType !== 'artwork') return;
+  const catalog = ['home', 'search', 'profile'].includes(tab.kind);
+  let saved, initialItems = [];
+  if (catalog) {
+    const key = JSON.stringify([clearCatalogResponses.revision, tab.query, tab.profileRef, selectedRating(tab),
+      tab.sort, tab.selectedSources]);
+    let view = catalogMediaViews.get(tab);
+    if (view?.key !== key) catalogMediaViews.set(tab, view = { key, modes: {} });
+    // Keep settled lists by reference, together with the cursors for their
+    // upstream page sizes. A mode change never copies the collection.
+    const fields = ['items', 'errors', 'hasMore', 'page', 'loadError', 'sourcePages', 'pausedSources',
+      'rule34RetryAt', 'sourceRetryAt', 'sourceServerRetryAt', 'searchPageStats',
+      'searchMediaEmptyPages', 'profile', 'profileError', 'profileGridItems'];
+    if (!tab.loading && !tab.loadError && !tab.profileError && tab.started)
+      view.modes[previous] = Object.fromEntries(fields.map(field => [field, tab[field]]));
+    saved = view.modes[media];
+    if (!saved) {
+      const candidates = view.modes.all?.items ?? tab.items;
+      if (media === 'all' || candidates.some(item => CatalogLogic.matchesSearchMedia(item, media))) initialItems = candidates;
+    }
+    tab.searchController?.abort();
+    tab.profileController?.abort();
+    tab.profileVersion = (tab.profileVersion || 0) + 1;
+    if (tab.kind === 'profile')
+      tab.profileGridItems = saved?.profileGridItems ?? view.modes.all?.profileGridItems ?? tab.profileGridItems;
+    delete tab.profileBanner;
+    tab.loading = false;
+  }
+  tab.searchMedia = media === 'all' ? undefined : media;
+  tab.searchMediaEmptyPages = 0;
+  delete tab.mediaContinuationTried;
+  tab.artworkGeneration = (tab.artworkGeneration || 0) + 1;
+  const resetWindow = key => {
+    const previousWindow = tab.virtualState?.[key];
+    if (previousWindow) tab.virtualState[key] =
+      { cols: previousWindow.cols, pitch: previousWindow.pitch, startRow: 0, endRow: 0 };
+  };
+  if (tab.kind === 'detail') {
+    tab.artworkLists?.delete('related');
+    resetWindow('related');
+  } else {
+    tab.artworkLists?.clear();
+    for (const key of Object.keys(tab.virtualState || {})) resetWindow(key);
+    tab.scrollTop = main.scrollTop = 0;
+  }
+  delete tab.resumePrefetchAt;
+  saveSession();
+  if (saved) {
+    Object.assign(tab, saved);
+    requestAnimationFrame(() => { if (currentTab() === tab) render(); });
+  } else if (tab.kind === 'profile') void loadProfile(tab, false, initialItems);
+  else if (catalog) void loadSearch(tab, false, false, null, initialItems);
+  else render();
 }
 
 function setSavedWorks(collection, items, changed = items) {
@@ -1450,6 +1532,7 @@ const groupRepairs = {
     recent = replace(recent);
     localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
     for (const tab of tabs) {
+      catalogMediaViews.delete(tab);
       for (const field of ['items', 'related', 'creatorWorks', 'creatorCandidates', 'profileGridItems'])
         if (tab[field]) tab[field] = replace(tab[field]);
       let followChanged = false;
@@ -1594,6 +1677,7 @@ function favoritesController() {
     getActiveTab: currentTab, outboxChanged: () => { void saveSession(); },
     workTokens: item => CatalogLogic.workHistoryTokens(item),
     renderArtworks: items => renderFavoriteArtworkGrid(items),
+    renderArtworkFilters: (tab, leading) => renderFeedFilters(tab, { ratingAction: 'favorites-rating', leading }),
     renderEntities: (cards, entity) => renderFavoriteEntityGrid(cards, entity),
     viewedExamples: favoriteViewedExamples,
     renderEntityCard: card => card.cover ? renderCard(card.cover,false,{label:card.tag.replaceAll('_',' '),query:card.tag}) : '',
@@ -1616,7 +1700,7 @@ function reconcileFavoriteGroupRoutes() {
   for(const route of artworkRoutes){
     const source=route.source;if(source.kind!=='favorites'||source.favoriteType!=='artwork')continue;
     const current=route.engine.items[route.engine.state.index];if(!current)continue;
-    const allowed=item=>!artworkActionsController().isHidden(item)&&!CatalogLogic.isWorkHidden(item,contentPreferences)&&CatalogLogic.matchesRating(item,selectedRating(source));
+    const allowed=item=>!artworkActionsController().isHidden(item)&&!CatalogLogic.isWorkHidden(item,contentPreferences)&&CatalogLogic.matchesRating(item,selectedRating(source))&&CatalogLogic.matchesSearchMedia(item,route.searchMedia);
     const pack=groups.find(row=>row.groupId&&row.items.some(item=>CatalogLogic.sameWork(item,current)));
     if(!pack&&!source.manualFavoriteGroup)continue;
     const items=(pack?pack.items:all).filter(allowed);
@@ -1624,7 +1708,7 @@ function reconcileFavoriteGroupRoutes() {
       source.items=items;route.readRaw=null;route.readPreferences=null;continue;
     }
     route.navigationController?.abort();route.warmController?.abort();route.warmFor=null;
-    route.source={id:nextArtworkSourceId--,artworkDetached:true,kind:'favorites',favoriteType:'artwork',rating:source.rating,
+    route.source={id:nextArtworkSourceId--,artworkDetached:true,kind:'favorites',favoriteType:'artwork',rating:source.rating,searchMedia:route.searchMedia,
       ...(pack?{manualFavoriteGroup:pack.groupId}:{}),items,started:true,artworkLists:new Map()};
     route.backup=route.source;route.signature=artworkSourceSignature(route.source);route.readRaw=null;route.readPreferences=null;
     route.readVersions=new Map();route.engine.reset(items,current);
@@ -1632,7 +1716,8 @@ function reconcileFavoriteGroupRoutes() {
 }
 
 function renderFavoriteArtworkGrid(items) {
-  const groups=favoriteGroupsController(),rows=groups.layout(items),tab=currentTab();
+  const tab = currentTab(), groups = favoriteGroupsController();
+  const rows = groups.layout(CatalogLogic.filterSearchMedia(items, tab?.searchMedia));
   if(tab)tab.favoriteGroupCards=new Map(rows.map(row=>[row.item.key,row]));
   return `<p class="settings-hint">Drag one artwork onto another to group them. Right-click for group actions.</p>
     ${groups.error?'<p class="error" role="alert">Groups could not be loaded. <button class="inline-retry" data-action="favorite-groups-retry">Try again</button></p>':''}
@@ -1644,7 +1729,10 @@ function favoriteGroupFor(item, source=currentTab()) {
   const tab=source?.kind==='detail'?source.artworkRoute?.source:source;
   if(tab?.manualFavoriteGroup)return favoriteGroupsController().layout(favoritesController().artworks()).find(row=>row.groupId===tab.manualFavoriteGroup&&row.items.some(work=>CatalogLogic.sameWork(work,item)))||null;
   if(tab?.kind!=='favorites'||tab.favoriteType!=='artwork')return null;
-  return favoriteGroupsController().layout(tab.items||[]).find(row=>row.groupId&&row.items.some(work=>CatalogLogic.sameWork(work,item)))||null;
+  const visible = tab.favoriteGroupCards;
+  if (visible) return visible.get(item.key)?.groupId ? visible.get(item.key) : null;
+  const items = CatalogLogic.filterSearchMedia(tab.items || [], tab.searchMedia);
+  return favoriteGroupsController().layout(items).find(row=>row.groupId&&row.items.some(work=>CatalogLogic.sameWork(work,item)))||null;
 }
 
 function openFavoriteGroupPicker(item, trigger) {
@@ -3393,7 +3481,7 @@ function mergeRelatedWorks(item, existing, incoming) {
   return ranked.sort((a, b) => position(a) - position(b));
 }
 
-async function loadProfile(tab, append = false) {
+async function loadProfile(tab, append = false, initialItems = null) {
   const alive = () => findTab(tab.id) === tab || tab.artworkDetached && !tab.artworkDisposed;
   if (!append) { tab.profileBanner = ''; delete tab.resumePrefetchAt; }
   if (tab.profileRef?.source === 'artist') {
@@ -3403,7 +3491,7 @@ async function loadProfile(tab, append = false) {
     tab.selectedSources = [...CatalogLogic.supportedSources];
     tab.profile = { name: tab.title, role: CatalogLogic.participantRoleLabel(
       tab.profileRef.participantRole || CatalogLogic.participantRole(tab.profileRef.artist)) };
-    await loadSearch(tab, append);
+    await loadSearch(tab, append, false, null, initialItems);
     return;
   }
   if (!alive() || append && (tab.loading || tab.hasMore === false || tab.loadError)) return;
@@ -3413,16 +3501,24 @@ async function loadProfile(tab, append = false) {
   const version = tab.profileVersion = (tab.profileVersion || 0) + 1;
   tab.loading = true;
   if (!append) {
-    tab.items = []; tab.page = 0; tab.profileError = false;
+    tab.items = initialItems || []; tab.page = 0; tab.profileError = false;
+    tab.errors = {};
+    delete tab.searchMediaEmptyPages;
     delete tab.curationViews;
     tab.hasMore = true; tab.loadError = false;
-    tab.virtualState = {};
+    if (!initialItems) tab.virtualState = {};
   }
-  if (activeId === tab.id) render();
+  if (activeId === tab.id) {
+    if (initialItems) requestAnimationFrame(() => {
+      if (activeId === tab.id && !controller.signal.aborted && tab.loading) render();
+    });
+    else render();
+  }
   const ref = tab.profileRef;
   const page = append ? tab.page + 1 : 0;
   const params = new URLSearchParams({ source: ref.source, artist: ref.artist,
     rating: tab.rating || 'general', page: String(page) });
+  if (tab.searchMedia) params.set('media', tab.searchMedia);
   try {
     const profile = await request(`/api/profile?${params}`, { signal: controller.signal });
     if (!alive() || version !== tab.profileVersion) return;
@@ -3430,10 +3526,12 @@ async function loadProfile(tab, append = false) {
     tab.profile = profile;
     tab.errors = profile.notices || {};
     tab.title = profile.name;
-    const merged = append ? [...tab.items, ...profile.items] : profile.items;
+    const merged = append || initialItems?.length ? [...tab.items, ...profile.items] : profile.items;
     tab.items = [...new Map(merged.map(item => [item.key, item])).values()];
     tab.page = page;
     tab.hasMore = !!profile.hasMore && page < 100;
+    if (tab.searchMedia)
+      tab.searchMediaEmptyPages = profile.items.length ? 0 : (tab.searchMediaEmptyPages || 0) + 1;
     tab.profileError = false;
     tab.loadError = false;
     rememberItems(profile.items);
@@ -3493,7 +3591,7 @@ function artworkSourceSignature(source) {
     source.selectedSources, source.profileRef, source.favoriteType, source.favoriteOrigin,
     source.kind === 'follows' ? source.followOrder || 'date' : undefined,
     source.kind === 'follows' && source.followOrder === 'random' ? source.followRandomSeed : undefined,
-    source.kind === 'search' && source.searchMedia ? CatalogLogic.normalizeSearchMedia(source.searchMedia) : undefined]);
+    source.searchMedia && CatalogLogic.artworkFeedMedia(source, source.kind === 'detail' ? 'related' : '')]);
 }
 
 function copyArtworkSource(source) {
@@ -3754,7 +3852,7 @@ function createArtworkRoute(from, item, origin = null) {
   const pack=favoriteGroupFor(item,from);
   if(pack&&(origin?.closest?.('[data-favorite-group]')||from.kind==='favorites'&&from.favoriteType==='artwork')&&!from.manualFavoriteGroup)
     from={id:nextArtworkSourceId--,artworkDetached:true,kind:'favorites',favoriteType:'artwork',
-      manualFavoriteGroup:pack.groupId,items:[...pack.items],rating:from.rating,started:true,artworkLists:new Map()};
+      manualFavoriteGroup:pack.groupId,items:[...pack.items],rating:from.rating,searchMedia:from.searchMedia,started:true,artworkLists:new Map()};
   const related = from.kind === 'detail';
   const creator = related && !!origin?.closest?.('.author-strip');
   const list = related ? creator ? 'creator' : 'related' : from.kind;
@@ -3776,7 +3874,7 @@ function createArtworkRoute(from, item, origin = null) {
   const raw = list === 'related' ? source.related || [] : source.kind === 'recent' ? recent :
     source.kind === 'follows' ? artworkFollowItems(source) : source.items || [];
   const route = { source, signature: artworkSourceSignature(source),
-    searchMedia: source.kind === 'search' ? source.searchMedia : undefined,
+    searchMedia: CatalogLogic.artworkFeedMedia(source, list),
     returnOrigin: { source: returnSource, signature: artworkSourceSignature(returnSource),
       generation: returnSource.artworkGeneration || 0, detailKey: returnSource.kind === 'detail' ? returnSource.item?.key : '',
       preferences: contentPreferences, gridKey: returnGrid, groupId: pack?.groupId || '' },
@@ -4913,7 +5011,7 @@ function render() {
   else if (tab.kind === 'likes') markup = renderList('Понравившиеся', 'Лайки помогают подбирать рекомендации по вашему вкусу.', tab);
   else if (tab.kind === 'recommendations') markup = renderRecommendations(tab);
   else if (tab.kind === 'follows') markup = renderFollows(tab);
-  else if (tab.kind === 'recent') markup = renderList('Недавно открытое', 'История просмотра хранится на этом компьютере.', { items: recent, loading: false });
+  else if (tab.kind === 'recent') markup = renderList('Недавно открытое', 'История просмотра хранится на этом компьютере.', tab, recent);
   else if (tab.kind === 'settings') markup = renderSettings();
   if (sameTab) {
     const next = document.createElement('template');
@@ -5093,47 +5191,52 @@ function renderHome(tab) {
     `${tab.sort === 'popular' ? 'Популярные' : 'Новые'} иллюстрации`;
   return `<div class="content">
     <div class="favorite-tags">${favoriteTags.length ? favoriteTags.map((tag, i) => `<button class="tag-chip chip-${i % 6}" data-action="query" data-query="${escapeHtml(tag)}">${escapeHtml(tag.replaceAll('_', ' '))}<small>#${escapeHtml(tag)}</small></button>`).join('') : '<span class="favorite-tags-empty">Right-click a tag and save it to Favorites.</span>'}</div>
-    <div class="mode-tabs control-group">
-      ${[['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'Все изображения']].map(([mode, label]) => `<button class="mode-tab ${mode === tab.rating && tab.feed === 'illustrations' || mode === tab.feed ? 'active' : ''}" data-action="mode" data-mode="${mode}">${label}</button>`).join('')}
-    </div>
-    <section class="section"><div class="section-head"><h2>${headline}</h2><div class="section-head-actions">${`<button class="text-button ${tab.sort === 'popular' ? 'selected' : ''}" data-action="sort" data-sort="${tab.sort === 'popular' ? 'recent' : 'popular'}">${tab.sort === 'popular' ? 'Сначала новые' : 'Популярные'}</button>`}<button class="text-button" data-action="all">Показать все</button></div></div>
-      ${renderErrors(tab.errors)}${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(7) : !first.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : !first.length && tab.items.length ? emptyFeedMessage(tab) : renderGrid(first, '', new Set(), true)}
+    ${renderFeedFilters(tab, { ratingAction: 'mode', sourceAction: 'filter', order: 'catalog' })}
+    <section class="section"><div class="section-head"><h2>${headline}</h2><div class="section-head-actions"><button class="text-button" data-action="all">Показать все</button></div></div>
+      ${renderErrors(tab.errors)}${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(7) : !first.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : !first.length && tab.items.length && !tab.searchMedia ? emptyFeedMessage(tab) : renderGrid(first, '', new Set(), true)}
     </section>
     ${rest.length ? `<section class="section"><div class="section-head"><h2>Ещё из каталога</h2></div>${renderGrid(rest, 'home-rest', new Set(), true)}</section>` : ''}
     ${renderFeedTail(tab)}
   </div>`;
 }
 
-function renderSearch(tab) {
-  const blockedQuery = queryBlockedByFilters(tab.query);
-  const favoriteTag = CatalogLogic.favoriteTagFromQuery(tab.query);
-  const title = tab.rating === 'explicit' ? 'NSFW иллюстрации' : 'Иллюстрации';
+function renderFeedFilters(tab, { ratingAction, sourceAction, order, leading = '' } = {}) {
   const media = CatalogLogic.normalizeSearchMedia(tab.searchMedia);
-  const sort = CatalogLogic.catalogSort(tab);
+  const sort = order === 'following' ? tab.followOrder || 'date' : CatalogLogic.catalogSort(tab);
+  const ratingField = { category: 'category', mode: 'mode', 'favorites-rating': 'value' }[ratingAction] || 'rating';
   const group = (id, label, buttons) => `<div class="catalog-filter catalog-filter-${id}" data-render-key="search-${id}">
     <span class="catalog-filter-label" id="search-${id}-label">${label}</span>
-    <div class="control-group" role="group" aria-labelledby="search-${id}-label">${buttons}</div>
+    <div class="control-group" role="group" ${id === 'sort' && order === 'following' ? 'aria-label="Following order"' : `aria-labelledby="search-${id}-label"`}>${buttons}</div>
   </div>`;
-  return `<div class="content">
-    <div class="search-heading"><h1>${title}${tab.query ? ` · <span data-no-i18n>${escapeHtml(tab.query)}</span>` : ''}</h1>${favoriteTag ? `<button class="icon-button" data-action="content-more" data-context-tag="${escapeHtml(favoriteTag)}" aria-label="Tag actions" title="Tag actions" aria-haspopup="menu">${svg('more')}</button>` : ''}</div>
-    <div class="search-tools catalog-search-tools" role="group" aria-label="Search filters" data-render-key="search-filters">
-      ${group('rating', 'Rating', [['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'All ratings']]
-        .map(([rating, label]) => `<button type="button" class="filter-button ${rating === tab.rating ? 'active' : ''} ${rating === 'explicit' ? 'adult-filter' : ''}" data-action="category" data-category="${rating}" aria-pressed="${rating === tab.rating}">${label}</button>`).join(''))}
+  const orders = order === 'following' ? [['date', 'Date', ''], ['random', 'Random', '']] : [
+    ['recent', 'Новые', 'Последние публикации всех выбранных источников.'],
+    ['popular', 'Популярные', 'Danbooru, Gelbooru и Rule34 — по оценкам за всё время. Sankaku — официальный порядок популярности сайта.']
+  ];
+  return `<div class="search-tools catalog-search-tools" role="group" aria-label="Artwork filters" data-render-key="search-filters">
+      ${leading}
+      ${ratingAction ? group('rating', 'Rating', [['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'All ratings']]
+        .map(([rating, label]) => `<button type="button" class="filter-button ${rating === tab.rating ? 'active' : ''} ${rating === 'explicit' ? 'adult-filter' : ''}" data-action="${ratingAction}" data-${ratingField}="${rating}" aria-pressed="${rating === tab.rating}">${label}</button>`).join('')) : ''}
       ${group('media', 'Media type', [['all', 'All'], ['images', 'Images'], ['videos', 'Video']]
         .map(([value, label]) => `<button type="button" class="filter-button ${value === media ? 'active' : ''}" data-action="search-media" data-media="${value}" aria-pressed="${value === media}">${label}</button>`).join(''))}
-      ${group('sources', 'Sources', Object.entries(names).map(([source, name]) => {
+      ${sourceAction ? group('sources', 'Sources', Object.entries(names).map(([source, name]) => {
         const selected = tab.selectedSources.includes(source);
         const last = selected && tab.selectedSources.length === 1;
         const hint = sourceKeyHint(source);
         const label = name + hint;
         const tip = last ? 'Keep at least one source selected' : label;
-        return `<button type="button" class="filter-button ${selected ? 'active' : ''}" data-action="filter" data-source="${source}" aria-pressed="${selected}" aria-label="${escapeHtml(label)}" title="${escapeHtml(tip)}"${last ? ' aria-disabled="true"' : ''}>${name}${hint ? '<span aria-hidden="true" class="catalog-source-key-hint">!</span>' : ''}</button>`;
-      }).join(''))}
-      ${group('sort', 'Sort by', [
-        ['recent', 'Новые', 'Последние публикации всех выбранных источников.'],
-        ['popular', 'Популярные', 'Danbooru, Gelbooru и Rule34 — по оценкам за всё время. Sankaku — официальный порядок популярности сайта.']
-      ].map(([value, label, tip]) => `<button type="button" class="sort-button ${value === sort ? 'active' : ''}" data-action="sort" data-sort="${value}" aria-pressed="${value === sort}" title="${escapeHtml(tip)}">${label}</button>`).join(''))}
-    </div>
+        return `<button type="button" class="filter-button ${selected ? 'active' : ''}" data-action="${sourceAction}" data-source="${source}" aria-pressed="${selected}" aria-label="${escapeHtml(label)}" title="${escapeHtml(tip)}"${last ? ' aria-disabled="true"' : ''}>${name}${hint ? '<span aria-hidden="true" class="catalog-source-key-hint">!</span>' : ''}</button>`;
+      }).join('')) : ''}
+      ${order ? group('sort', 'Sort by', orders.map(([value, label, tip]) => `<button type="button" class="${order === 'following' ? 'filter' : 'sort'}-button ${value === sort ? 'active' : ''}" ${order === 'following' ? `data-action="follow-order" data-order="${value}"` : `data-action="sort" data-sort="${value}"`} aria-pressed="${value === sort}"${tip ? ` title="${escapeHtml(tip)}"` : ''}>${label}</button>`).join('')) : ''}
+    </div>`;
+}
+
+function renderSearch(tab) {
+  const blockedQuery = queryBlockedByFilters(tab.query);
+  const favoriteTag = CatalogLogic.favoriteTagFromQuery(tab.query);
+  const title = tab.rating === 'explicit' ? 'NSFW иллюстрации' : 'Иллюстрации';
+  return `<div class="content">
+    <div class="search-heading"><h1>${title}${tab.query ? ` · <span data-no-i18n>${escapeHtml(tab.query)}</span>` : ''}</h1>${favoriteTag ? `<button class="icon-button" data-action="content-more" data-context-tag="${escapeHtml(favoriteTag)}" aria-label="Tag actions" title="Tag actions" aria-haspopup="menu">${svg('more')}</button>` : ''}</div>
+    ${renderFeedFilters(tab, { ratingAction: 'category', sourceAction: 'filter', order: 'catalog' })}
     ${renderErrors(tab.errors)}
     ${!blockedQuery && (tab.items.length || Object.keys(tab.searchPageStats || {}).length) ? renderSearchSummary(tab) : ''}
     ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : blockedQuery ? '<div class="empty">Запрос содержит тег, скрытый фильтрами содержимого. <button class="inline-retry" data-action="content-settings">Изменить фильтры</button></div>' : tab.loading && !tab.items.length ? skeletons(12) : !tab.items.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : renderGrid(tab.items, 'search')}
@@ -5170,7 +5273,7 @@ function renderSearchSummary(tab) {
   if (counts.hiddenKnown) parts.push(`Просмотренные и сохранённые: ${counts.hiddenKnown}`);
   const sourceCounts = {};
   for (const stats of Object.values(tab.searchPageStats || {})) {
-    const totals = sourceCounts[stats.source] ||= { unavailable: 0, ratingFiltered: 0, tagFiltered: 0 };
+    const totals = sourceCounts[stats.source] ||= { unavailable: 0, ratingFiltered: 0, tagFiltered: 0, mediaFiltered: 0 };
     for (const key of Object.keys(totals)) totals[key] += Number(stats[key]) || 0;
   }
   const sourceNotes = Object.entries(sourceCounts).flatMap(([source, counts]) => {
@@ -5179,6 +5282,7 @@ function renderSearchSummary(tab) {
     if (counts.unavailable) notes.push(`${label}: записей без доступного файла в API — ${counts.unavailable}`);
     if (counts.ratingFiltered) notes.push(`${label}: записей другого рейтинга — ${counts.ratingFiltered}`);
     if (counts.tagFiltered) notes.push(`${label}: записей без нужных тегов — ${counts.tagFiltered}`);
+    if (counts.mediaFiltered) notes.push(`${label}: ${globalThis.DartI18n?.translate('Other media types') || 'Other media types'} — ${counts.mediaFiltered}`);
     return notes;
   });
   return `<div class="search-result-summary" role="status"><span>${escapeHtml(parts.join(' · '))}</span>${sourceNotes.length ? `<span class="muted">${escapeHtml(sourceNotes.join(' · '))}</span>` : ''}</div>`;
@@ -5505,7 +5609,7 @@ function renderRecommendationTail(tab) {
     .filter(stream => stream.sources.length && stream.error);
   const waitingForRetry = recovery.some(stream => Number.isFinite(stream.retryAt));
   const waitingForSettings = recovery.length && recovery.every(stream => stream.needsSettings);
-  return tab.loading ? tab.items.length ? '<div class="feed-status">Подбираем ещё…</div>' : '' : tab.loadError ? '<div class="feed-status">Не удалось продолжить подбор. <button data-action="recommendation-more-retry">Повторить</button></div>' : tab.hasMore && tab.recommendationPaused && recovery.length ? `<div class="feed-status" role="status">${waitingForSettings ? 'Проверьте подключение источников в настройках.' : waitingForRetry ? 'Источники временно недоступны. Повторим автоматически.' : 'Автоматические повторы приостановлены.'} <button data-action="${waitingForSettings ? 'settings' : 'recommendation-more-retry'}">${waitingForSettings ? 'Настроить' : 'Повторить'}</button></div>` : tab.hasMore && tab.recommendationPaused ? '<div class="feed-status">Новых совпадений пока нет. <button data-action="recommendation-continue">Искать дальше</button></div>' : tab.hasMore ? `<div class="feed-sentinel" data-auto-load="recommendations" data-tab-id="${tab.id}" aria-hidden="true"></div>` : tab.items.length ? '<div class="feed-status">Все доступные рекомендации загружены</div>' : '';
+  return tab.loading ? tab.items.length ? '<div class="feed-status">Подбираем ещё…</div>' : '' : tab.loadError ? '<div class="feed-status">Не удалось продолжить подбор. <button data-action="recommendation-more-retry">Повторить</button></div>' : tab.hasMore && tab.recommendationPaused && recovery.length ? `<div class="feed-status" role="status">${waitingForSettings ? 'Проверьте подключение источников в настройках.' : waitingForRetry ? 'Источники временно недоступны. Повторим автоматически.' : 'Автоматические повторы приостановлены.'} <button data-action="${waitingForSettings ? 'settings' : 'recommendation-more-retry'}">${waitingForSettings ? 'Настроить' : 'Повторить'}</button></div>` : tab.hasMore && tab.recommendationPaused ? '<div class="feed-status">Новых совпадений пока нет. <button data-action="recommendation-continue">Искать дальше</button></div>' : tab.hasMore ? renderFeedContinuation(tab, 'recommendations') : tab.items.length ? '<div class="feed-status">Все доступные рекомендации загружены</div>' : '';
 }
 
 function renderRecommendations(tab) {
@@ -5525,13 +5629,10 @@ function renderRecommendations(tab) {
       <div class="recommendation-tags"><span>Ваши частые теги</span>${renderRecommendationTagChips(visibleNames, 'character')}${hiddenNameCount ? `<button class="filter-button" data-action="recommendation-tags-more" aria-expanded="${!!tab.showMoreRecommendationNames}">${tab.showMoreRecommendationNames ? 'Свернуть' : `Ещё +${hiddenNameCount}`}</button>` : ''}<button class="filter-button recommendation-other-toggle" data-action="recommendation-other" aria-expanded="${!!tab.otherTagsOpen}" aria-controls="recommendation-other-panel">Other</button></div>
       ${copyrights.length ? `<div class="recommendation-tags recommendation-copyright-tags"><span>Copyright</span>${renderRecommendationTagChips(visibleCopyrights, 'copyright')}${hiddenCopyrightCount ? `<button class="filter-button" data-action="recommendation-copyright-more" aria-expanded="${!!tab.showMoreRecommendationCopyright}">${tab.showMoreRecommendationCopyright ? 'Свернуть' : `Ещё +${hiddenCopyrightCount}`}</button>` : ''}</div>` : ''}
       ${tab.otherTagsOpen ? `<div class="recommendation-other-panel" id="recommendation-other-panel"><div class="recommendation-other-heading"><strong>Теги содержания</strong><span class="recommendation-other-count">${filteredRecommendationOtherTags(tab).length} из ${groups.other.length}</span></div><p class="recommendation-other-note">Частые необычные теги влияют на подбор. Приглушённые общие теги учитываются только с жёлтым приоритетом. Настройка — правой кнопкой мыши.</p><input class="recommendation-other-filter" type="search" data-recommendation-other-filter value="${escapeHtml(tab.otherTagFilter || '')}" placeholder="Найти тег, например group_sex" aria-label="Найти тег содержания"><div class="recommendation-other-list">${renderRecommendationOtherList(tab)}</div></div>` : ''}
-      <div class="search-tools">
-        <div class="source-filters control-group">${[['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'Все изображения']].map(([rating, label]) => `<button class="filter-button ${rating === tab.rating ? 'active' : ''} ${rating === 'explicit' ? 'adult-filter' : ''}" data-action="recommendation-rating" data-rating="${rating}">${label}</button>`).join('')}</div>
-        <div class="source-filters control-group">${Object.entries(names).map(([source, name]) => `<button class="filter-button ${tab.selectedSources.includes(source) ? 'active' : ''}" data-action="recommendation-source" data-source="${source}" aria-pressed="${tab.selectedSources.includes(source)}">${name}${sourceKeyHint(source)}</button>`).join('')}</div>
-      </div>
+      ${renderFeedFilters(tab, { ratingAction: 'recommendation-rating', sourceAction: 'recommendation-source' })}
       <section class="section"><div class="section-head"><h2>Для вас</h2><button class="text-button" data-action="recommendation-refresh">Обновить</button></div>
         ${renderErrors(tab.errors, 'recommendation-more-retry')}
-         ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(10) : tab.items.length ? renderGrid(tab.items, 'recommendations') : contentPreferences.hideViewedAndSaved ? '<div class="empty">Непросмотренных работ по этим тегам пока нет. Попробуйте другой тег или источник.</div>' : '<div class="empty">По выбранным тегам пока нет подходящих работ. Попробуйте другой рейтинг или источник.</div>'}
+         ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(10) : tab.items.length || tab.searchMedia ? renderGrid(tab.items, 'recommendations') : contentPreferences.hideViewedAndSaved ? '<div class="empty">Непросмотренных работ по этим тегам пока нет. Попробуйте другой тег или источник.</div>' : '<div class="empty">По выбранным тегам пока нет подходящих работ. Попробуйте другой рейтинг или источник.</div>'}
         <div data-recommendation-tail>${renderRecommendationTail(tab)}</div>
       </section>`}
   </div>`;
@@ -5586,15 +5687,14 @@ function renderFollows(tab) {
       ${follows.length ? `<div class="followed-artists">${follows.map(follow => renderFollowArtist(follow, tab)).join('')}</div>` : ''}</div>` : ''}
     ${!settings.hasApiKey ? '<div class="source-notice">Для работ Gelbooru укажите API key в настройках.</div>' : ''}
     ${!follows.length ? '<div class="empty feature-empty">Добавьте тег художника или нажмите «Подписаться» на его работе.</div>' : `
-      <div class="search-tools follow-filters"><div class="source-filters control-group">${[['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'Все изображения']].map(([rating, label]) => `<button class="filter-button ${rating === tab.rating ? 'active' : ''} ${rating === 'explicit' ? 'adult-filter' : ''}" data-action="follow-rating" data-rating="${rating}">${label}</button>`).join('')}</div>
-        <div class="source-filters control-group follow-order" role="group" aria-label="Following order">${[['date', 'Date'], ['random', 'Random']].map(([order, label]) => `<button type="button" class="filter-button ${(tab.followOrder || 'date') === order ? 'active' : ''}" data-action="follow-order" data-order="${order}" aria-pressed="${(tab.followOrder || 'date') === order}">${label}</button>`).join('')}</div></div>
+      ${renderFeedFilters(tab, { ratingAction: 'follow-rating', order: 'following' })}
       <section class="section"><div class="section-head"><h2>Последние работы${tab.newKeys?.size ? ` · ${tab.newKeys.size} новых` : ''}</h2><div class="follow-feed-actions">${sourceIcon}<button class="text-button" data-action="follow-refresh">Обновить</button></div></div>
         ${tab.followSourceNotices?.sankaku || tab.followSourceErrors?.sankaku ? renderErrors({ sankaku: tab.followSourceErrors?.sankaku || tab.followSourceNotices.sankaku }, 'follow-refresh') : ''}
         ${tab.seenError ? '<div class="source-notice">Не удалось сохранить отметку просмотра. При следующем открытии метка «Новое» может повториться.</div>' : ''}
-         ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(10) : tab.items.length ? renderGrid(tab.items, 'follows', tab.newKeys, true) : tab.followComputed?.feed.items.length ? emptyFeedMessage(tab, 'follows') : '<div class="empty">В этом рейтинге пока нет изображений от авторов, на которых вы подписаны.</div>'}
+         ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(10) : tab.items.length || tab.searchMedia ? renderGrid(tab.items, 'follows', tab.newKeys, true) : tab.followComputed?.feed.items.length ? emptyFeedMessage(tab, 'follows') : '<div class="empty">В этом рейтинге пока нет изображений от авторов, на которых вы подписаны.</div>'}
          ${tab.loading ? tab.items.length ? '<div class="feed-status">Обновляем остальных авторов…</div>' : '' :
            tab.followLoadingMore ? '<div class="feed-status">Загружаем ещё…</div>' :
-             tab.hasMore ? `<div class="feed-sentinel" data-auto-load="follows" data-tab-id="${tab.id}" aria-hidden="true"></div>` :
+             tab.hasMore ? renderFeedContinuation(tab, 'follows') :
                tab.items.length && !tab.followStreams?.length ? '<div class="feed-status">Все доступные работы загружены</div>' : ''}
       </section>`}
   </div>`;
@@ -5663,20 +5763,21 @@ function renderProfile(tab) {
       <div><h1 data-no-i18n>${escapeHtml(name)}</h1><p class="section-sub">${escapeHtml(profile?.role || (['gelbooru', 'rule34', 'sankaku'].includes(ref.source) ? 'Загрузчик' : 'Художник'))}${sourceLabel ? ` · ${escapeHtml(sourceLabel)}` : ''}</p></div>
       <div class="profile-actions">${followButton({ source: artistProfile ? 'danbooru' : ref.source, artistId: ref.artist,
         service: ref.service, name })}${profile?.url ? `<button class="secondary-button" data-action="profile-external">Открыть на сайте ↗</button>` : ''}</div></div>
-    <div class="source-filters control-group">${[['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'Все']].map(([rating, label]) => `<button class="filter-button ${tab.rating === rating ? 'active' : ''}" data-action="profile-rating" data-rating="${rating}">${label}</button>`).join('')}</div>
+    ${renderFeedFilters(tab, { ratingAction: 'profile-rating' })}
     <section class="section"><div class="section-head"><h2>Работы</h2></div>
-      ${renderErrors(tab.errors)}
+      ${renderErrors(tab.errors, tab.profileRef?.source === 'artist' ? 'retry-search' : 'profile-retry')}
       ${tab.profileError ? '<div class="error-box">Не удалось загрузить профиль. <button class="inline-retry" data-action="profile-retry">Повторить</button></div>' : ''}
       ${tab.loading && !tab.items.length ? skeletons(8) : renderGrid(tab.items, 'profile')}
       ${renderFeedTail(tab, true)}
     </section></div>`;
 }
 
-function renderList(title, subtitle, tab) {
+function renderList(title, subtitle, tab, items = tab.items) {
   const empty = tab.kind === 'likes' ? 'Поставьте лайк сердечком, чтобы сохранить работу здесь.'
     : tab.kind === 'bookmarks' ? 'Нажмите значок закладки на работе, чтобы вернуться к ней позже.' : 'Здесь пока нет работ.';
   return `<div class="content"><h1>${title}</h1><p class="section-sub">${subtitle}</p>
-    <section class="section" style="margin-top:32px">${tab.loading ? skeletons(10) : tab.items?.length ? renderGrid(tab.items, tab.kind) : `<div class="empty">${empty}</div>`}</section></div>`;
+    ${renderFeedFilters(tab)}
+    <section class="section">${tab.loading ? skeletons(10) : items?.length ? renderGrid(items, tab.kind) : `<div class="empty">${empty}</div>`}</section></div>`;
 }
 
 function hasResultError(errors) {
@@ -5709,10 +5810,17 @@ function renderFeedTail(tab, profile = false) {
     ? '<div class="feed-status">Часть источников временно недоступна. <button data-action="retry-search">Повторить источники</button></div>' : '';
   // Rare media types can leave many consecutive pages empty. Keep the same
   // cursors, but let the user resume before automatically scanning again.
-  if (tab.hasMore && tab.kind === 'search' && tab.searchMedia && tab.searchMediaEmptyPages >= searchMediaLookahead)
-    return retry + '<div class="feed-status"><button type="button" data-action="search-media-more">Искать дальше</button></div>';
-  if (tab.hasMore) return retry + `<div class="feed-sentinel" data-auto-load="${profile ? 'profile' : 'search'}" data-tab-id="${tab.id}" aria-hidden="true"></div>`;
+  if (tab.hasMore) return retry + renderFeedContinuation(tab, profile ? 'profile' : 'search');
   return retry || (tab.items.length ? '<div class="feed-status">Все доступные результаты загружены</div>' : '');
+}
+
+function renderFeedContinuation(tab, feed) {
+  const catalog = feed === 'search' || feed === 'profile';
+  const pause = catalog ? tab.searchMediaEmptyPages >= searchMediaLookahead :
+    !tab.artworkLists?.has(feed) && tab.mediaContinuationTried;
+  if (tab.searchMedia && pause)
+    return `<div class="feed-status"><button type="button" data-action="search-media-more" data-feed="${feed}">Искать дальше</button></div>`;
+  return `<div class="feed-sentinel" data-auto-load="${feed}" data-tab-id="${tab.id}" aria-hidden="true"></div>`;
 }
 
 function queryBlockedByFilters(query) {
@@ -5727,7 +5835,7 @@ function renderRelatedTail(tab) {
     ? renderErrors(tab.relatedErrors, 'related-retry') : '';
   if (tab.relatedLoading) return notices + (tab.related?.length ? '<div class="feed-status">Загружаем ещё похожие работы…</div>' : '');
   if (tab.relatedError) return notices + '<div class="feed-status">Не удалось продолжить подбор. <button data-action="related-retry">Повторить</button></div>';
-  if (tab.relatedHasMore) return notices + `<div class="feed-sentinel" data-auto-load="related" data-tab-id="${tab.id}" aria-hidden="true"></div>`;
+  if (tab.relatedHasMore) return notices + renderFeedContinuation(tab, 'related');
   if (notices) return notices + '<div class="feed-status">Подбор в доступных источниках завершён. Приостановленные источники можно повторить.</div>';
   return tab.related?.length ? '<div class="feed-status">Новые совпадения по тегам этой работы пока закончились.</div>' : '';
 }
@@ -5998,8 +6106,7 @@ function filterFeedWorks(items, tab, alreadyGrouped = false, gridKey = '', keepO
       CatalogLogic.matchesRating, CatalogLogic.groupingRevision(supported));
   let works = CatalogLogic.filterWorks(
     alreadyGrouped ? supported : CatalogLogic.groupWorks(supported), contentPreferences);
-  if (tab?.kind === 'search' && tab.searchMedia)
-    works = CatalogLogic.filterSearchMedia(works, tab.searchMedia);
+  if (tab?.searchMedia) works = CatalogLogic.filterSearchMedia(works, CatalogLogic.artworkFeedMedia(tab, gridKey));
   if (contentPreferences.hideFollowedArtists) works = filterFollowedFeedWorks(works, tab, gridKey);
   const hideKnown = contentPreferences.hideViewedAndSaved && isHideableFeed(tab, gridKey);
   if (!hideKnown) return keepOrder ? works : curateFeedWorks(works, tab, gridKey);
@@ -6039,23 +6146,27 @@ function emptyFeedMessage(tab, gridKey = '') {
 
 function renderGrid(items, key = '', newKeys = new Set(), alreadyGrouped = false) {
   const tab = currentTab();
-  const mediaFiltered = tab?.kind === 'search' && key === 'search' && tab.searchMedia;
+  const mediaFiltered = tab?.searchMedia && CatalogLogic.artworkFeedMedia(tab, key);
+  if (!items.length) tab?.artworkLists?.delete(key || tab.kind);
   if (!items.length && tab?.rating === 'explicit' && selectedRating(tab) === 'none' &&
       ['home', 'search', 'profile', 'recommendations', 'follows'].includes(tab.kind)) return emptyNsfwRatingsMessage();
   if (!items.length && !mediaFiltered) return '<div class="empty">Здесь пока нет изображений. Измените запрос или выберите другой источник.</div>';
   let works = items.length
     ? filterFeedWorks(items, tab, alreadyGrouped, key, tab?.kind === 'home' && alreadyGrouped) : items;
   if (tab?.kind === 'profile' && key === 'profile') {
-    works = CatalogLogic.stableFeedItems(tab.profileGridRating === tab.rating
+    works = CatalogLogic.stableFeedItems(tab.profileGridRating === selectedRating(tab)
       ? tab.profileGridItems : [], works);
     tab.profileGridItems = works;
-    tab.profileGridRating = tab.rating;
+    tab.profileGridRating = selectedRating(tab);
   }
   if (!works.length) {
+    tab.artworkLists?.delete(key || tab.kind);
     if (!mediaFiltered) return emptyFeedMessage(tab, key);
-    tab.artworkLists?.delete(key);
-    const loading = tab.loading || tab.hasMore && !tab.loadError && !(tab.searchMediaEmptyPages >= searchMediaLookahead);
-    const message = loading ? 'Looking for matching works…' : tab.hasMore
+    const more = key === 'related' ? tab.relatedHasMore : tab.hasMore;
+    const paging = key === 'related' ? tab.relatedLoading : tab.loading || tab.followLoadingMore;
+    const catalog = ['home', 'profile', 'search'].includes(tab.kind);
+    const loading = paging || catalog && more && !tab.loadError && !(tab.searchMediaEmptyPages >= searchMediaLookahead);
+    const message = loading ? 'Looking for matching works…' : more
       ? 'No matches on the loaded pages.' : 'No results for this media type.';
     return `<div class="empty" role="status">${message}</div>`;
   }
@@ -6064,7 +6175,7 @@ function renderGrid(items, key = '', newKeys = new Set(), alreadyGrouped = false
   // under the media filter. Mounting every matching video can cost more than
   // showing the same viewport in All mode.
   return renderVirtualGrid(works, key, item => renderFeedCard(item, tab, newKeys, key),
-    mediaFiltered ? { threshold: 100 } : undefined);
+      mediaFiltered ? { threshold: 100 } : undefined);
 }
 
 // Artwork and Favorite entity grids share one measured window and scroll
@@ -6240,8 +6351,9 @@ function renderDetail(tab) {
       ${visibleCreatorWorks.length ? `<div class="author-strip">${visibleCreatorWorks.map(entry => renderCard(entry)).join('')}</div>` : tab.creatorLoading || !tab.creatorStarted ? skeletons(6) : `<p class="muted">${Object.keys(tab.creatorPages || {}).some(source => !tab.creatorPaused?.[source]) ? 'Больше работ можно посмотреть в профиле автора.' : 'Других работ в доступных источниках пока не найдено.'}</p>`}
       ${renderErrors(tab.creatorErrors, 'creator-retry')}</section>` : ''}
     ${images.length ? `<section class="section related-section"><div class="section-head"><h2>Похожие работы</h2></div>
+      ${renderFeedFilters(tab)}
       ${tab.relatedQuery ? '<p class="section-sub section-note">По персонажам и содержательным тегам работы. Подбор расширяется при прокрутке; показаны и другие авторы.</p>' : ''}
-      ${tab.relatedLoading && !tab.related?.length || !tab.relatedStarted ? skeletons(10) : tab.related?.length ? renderGrid(tab.related, 'related') : tab.relatedError || !tab.relatedHasMore && Object.keys(tab.relatedErrors || {}).length ? '<p class="muted">Похожие работы сейчас недоступны.</p>' : tab.relatedHasMore ? '<p class="muted">Ищем похожие работы на следующих страницах…</p>' : '<p class="muted">Похожих работ по тегам не найдено.</p>'}
+      ${tab.relatedLoading && !tab.related?.length || !tab.relatedStarted ? skeletons(10) : tab.related?.length || tab.searchMedia ? renderGrid(tab.related || [], 'related') : tab.relatedError || !tab.relatedHasMore && Object.keys(tab.relatedErrors || {}).length ? '<p class="muted">Похожие работы сейчас недоступны.</p>' : tab.relatedHasMore ? '<p class="muted">Ищем похожие работы на следующих страницах…</p>' : '<p class="muted">Похожих работ по тегам не найдено.</p>'}
       ${renderRelatedTail(tab)}</section>` : ''}
   </div>`;
 }
@@ -7077,6 +7189,7 @@ const autoFeed = {
   },
   async load(tab, kind) {
     const started = Date.now();
+    if (tab.searchMedia && ['follows', 'related', 'recommendations'].includes(kind)) tab.mediaContinuationTried = true;
     try {
       if (kind === 'profile') await loadProfile(tab, true);
       else if (kind === 'related') await loadRelated(tab, true);
@@ -8192,11 +8305,14 @@ main.addEventListener('click', event => {
   }
   else if (action === 'all') openSearch('', { rating: tab?.rating || 'general',
     selectedSources: tab?.selectedSources || [...defaultSources],
-    sort: tab?.sort || 'recent', feed: tab?.feed || 'illustrations' });
+    sort: tab?.sort || 'recent', feed: tab?.feed || 'illustrations', searchMedia: tab?.searchMedia });
   else if (action === 'more-retry' && tab && !tab.loading) { tab.loadError = false; loadSearch(tab, true); }
-  else if (action === 'search-media-more' && tab?.kind === 'search' && !tab.loading && tab.hasMore) {
+  else if (action === 'search-media-more' && tab?.searchMedia) {
+    const { feed } = control.dataset;
+    if (tab.loading || tab.followLoadingMore || tab.relatedLoading ||
+        !(feed === 'related' ? tab.relatedHasMore : tab.hasMore)) return;
     tab.searchMediaEmptyPages = 0;
-    loadSearch(tab, true);
+    void autoFeed.load(tab, feed);
   }
   else if (action === 'retry-search' && tab && !tab.loading) {
     if (tab.kind === 'recommendations') loadRecommendations(tab);
@@ -8287,21 +8403,7 @@ main.addEventListener('click', event => {
     saveSession();
     loadSearch(tab);
   }
-  else if (action === 'search-media' && tab?.kind === 'search') {
-    if (!['all', 'images', 'videos'].includes(control.dataset.media)) return;
-    const media = CatalogLogic.normalizeSearchMedia(control.dataset.media);
-    if (media === CatalogLogic.normalizeSearchMedia(tab.searchMedia)) return;
-    tab.searchMedia = media === 'all' ? undefined : media;
-    tab.searchMediaEmptyPages = 0;
-    tab.artworkGeneration = (tab.artworkGeneration || 0) + 1;
-    tab.artworkLists?.delete('search');
-    const grid = tab.virtualState?.search;
-    if (grid) tab.virtualState.search = { cols: grid.cols, pitch: grid.pitch, startRow: 0, endRow: 0 };
-    delete tab.resumePrefetchAt;
-    tab.scrollTop = main.scrollTop = 0;
-    saveSession();
-    render();
-  }
+  else if (action === 'search-media' && tab) changeFeedMedia(tab, CatalogLogic.normalizeSearchMedia(control.dataset.media));
   else if (action === 'sort' && tab && tab.sort !== control.dataset.sort) {
     if (!['recent', 'popular'].includes(control.dataset.sort)) return;
     tab.sort = control.dataset.sort;
@@ -8313,8 +8415,6 @@ main.addEventListener('click', event => {
     if (tab.rating === mode) return;
     tab.feed = 'illustrations';
     if (tab.feed === 'illustrations') tab.rating = mode;
-    tab.selectedSources = [...defaultSources];
-    tab.sort = 'recent';
     saveSession();
     loadSearch(tab);
   }

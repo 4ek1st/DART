@@ -63,7 +63,7 @@ internal static class RatingSelectionFixtureTests
             var service = Activator.CreateInstance(type, [store])!;
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             var result = ((Task<SearchResponse>)type.GetMethod("SearchAsync")!.Invoke(service,
-                ["", 0, new[] { "danbooru", "gelbooru", "rule34", "sankaku" }, "none", "recent", "illustrations", timeout.Token, null])!)
+                ["", 0, new[] { "danbooru", "gelbooru", "rule34", "sankaku" }, "none", "recent", "illustrations", timeout.Token, null, "all"])!)
                 .GetAwaiter().GetResult();
             Expect(result.Items.Count == 0 && result.HasMoreSources.Count == 0 && result.Errors.Count == 0,
                 "both adult ratings off must finish without credentials or provider requests");

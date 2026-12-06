@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
+const vm = require('./helpers/viewer-vm.cjs');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'wwwroot', 'app.js'), 'utf8');
 
@@ -65,7 +65,7 @@ test('profile banner makes a small image from the existing decoded thumbnail', (
 
 test('profile shows the prepared banner without a second image URL', () => {
   const renderProfile = extract('function renderProfile(', '\nfunction renderList(',
-    'renderProfile', { names: { danbooru: 'Danbooru' },
+    'renderProfile', { CatalogLogic: require('../wwwroot/catalog-logic.js'), names: { danbooru: 'Danbooru' },
       escapeHtml: value => String(value), followButton: () => '', authorContextData: () => '',
       renderErrors: () => '', renderGrid: () => '', renderFeedTail: () => '',
       skeletons: () => '' });

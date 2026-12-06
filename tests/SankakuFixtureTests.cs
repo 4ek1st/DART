@@ -45,12 +45,13 @@ internal static class SankakuFixtureTests
         var service = new CatalogService(store);
         typeof(CatalogService).GetField("Sankaku", System.Reflection.BindingFlags.Instance |
             System.Reflection.BindingFlags.NonPublic)!.SetValue(service, new SankakuApi(store, http));
-        string Posts(int count, string prefix, string rating = "e") => JsonSerializer.Serialize(
+        string Posts(int count, string prefix, string rating = "e", int videoAt = -1) => JsonSerializer.Serialize(
             Enumerable.Range(0, count).Select(index => new
             {
                 id = prefix + index, rating, status = "active",
                 preview_url = "https://s.sankakucomplex.com/" + prefix + index + ".jpg",
-                file_url = "https://s.sankakucomplex.com/" + prefix + index + ".jpg"
+                file_url = "https://s.sankakucomplex.com/" + prefix + index +
+                    (index == videoAt ? ".WEBM?expires=2000000000" : ".jpg")
             }));
 
         handler.Responses.Enqueue((200, Posts(13, "First")));
@@ -81,6 +82,24 @@ internal static class SankakuFixtureTests
         var filtered = await service.SearchAsync("", 0, ["sankaku"], "general", "recent", "illustrations", default);
         Expect(filtered.Items.Count == 0 && filtered.SourceStats["sankaku"].RatingFiltered == 4 &&
             filtered.HasMoreSources.SequenceEqual(["sankaku"]), "local rating filtering stopped later available pages");
+
+        handler.Responses.Enqueue((200, Posts(80, "Still")));
+        var noVideos = await service.SearchAsync("", 0, ["sankaku"], "all", "recent", "illustrations", default, media: "videos");
+        Expect(noVideos.Items.Count == 0 && noVideos.HasMoreSources.SequenceEqual(["sankaku"]) &&
+            noVideos.SourceStats["sankaku"].MediaFiltered == 80, "a page without videos lost its cursor or counts");
+        handler.Responses.Enqueue((200, Posts(80, "Clouds", videoAt: 67)));
+        var nextVideos = await service.SearchAsync("", 1, ["sankaku"], "all", "recent", "illustrations", default, media: "videos");
+        Expect(nextVideos.Items.Single().Id == "Clouds67" && nextVideos.SourceStats["sankaku"].Returned == 1 &&
+            nextVideos.SourceStats["sankaku"].MediaFiltered == 79, "video selection returned the wrong media");
+        handler.Responses.Enqueue((200, Posts(48, "Scenes", videoAt: 15)));
+        var images = await service.SearchAsync("", 0, ["sankaku"], "all", "recent", "illustrations", default, media: "images");
+        Expect(images.Items.Count == 47 && images.Items.All(item => item.Id != "Scenes15"),
+            "image selection reused a cache from another media type or included a video");
+        handler.Responses.Enqueue((200, Posts(48, "Artist", videoAt: 15)));
+        var profile = await service.GetProfileAsync("sankaku", "neutral_artist", 1, "all", default, "images");
+        Expect(profile is { HasMore: true, Items.Count: 47 }, "profile did not share the media filter");
+        Expect(handler.Calls.TakeLast(4).Select(call => call.Path.Split('&')[1]).SequenceEqual(
+            ["limit=80", "limit=80", "limit=48", "limit=48"]), "media search used inconsistent source page sizes");
         Console.WriteLine("Sankaku short pages, popularity order and terminal page: PASS");
     }
 

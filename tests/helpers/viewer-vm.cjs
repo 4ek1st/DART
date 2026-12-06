@@ -8,6 +8,9 @@ const DartProviderPages = require('../../wwwroot/provider-pages.js');
 const DartFingerprintCache = require('../../wwwroot/fingerprint-cache.js');
 const app = fs.readFileSync(require.resolve('../../wwwroot/app.js'), 'utf8');
 const helpers = app.slice(app.indexOf('function selectedRating('), app.indexOf('\nfunction refreshNsfwTabs('));
+const feedFilters = app.slice(app.indexOf('function renderFeedFilters('), app.indexOf('\nfunction renderSearch('));
+const feedContinuation = app.slice(app.indexOf('function renderFeedContinuation('), app.indexOf('\nfunction queryBlockedByFilters('));
+const mediaLookahead = app.match(/const searchMediaLookahead = \d+;/)[0];
 const feedHelpers = app.slice(app.indexOf('function knownWorkTokens('), app.indexOf('\nfunction emptyFeedMessage('));
 const feedNames = [...feedHelpers.matchAll(/(?:async )?function (\w+)\(/g)].map(match => match[1]);
 
@@ -29,7 +32,7 @@ function createContext(sandbox = {}, options) {
     quickPreviewReturnFocus:null,quickPreviewSpaceHeld:false,quickPreviewRenderPending:false};
   for(const [key,value]of Object.entries(defaults))if(!Object.hasOwn(sandbox,key))sandbox[key]=value;
   const context = vm.createContext(sandbox, options);
-  vm.runInContext(helpers, context);
+  vm.runInContext(helpers + '\n' + feedFilters + '\n' + feedContinuation + '\n' + mediaLookahead, context);
   if (sandbox.CatalogLogic && !Object.hasOwn(sandbox, 'filterFeedWorks')) {
     // Recommendation publication shares the real grid eligibility pipeline.
     // Fragment fixtures get the same empty initial libraries as an app window;

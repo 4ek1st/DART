@@ -51,7 +51,7 @@ internal static class CatalogState
             foreach (var field in fields)
                 if (tab.ContainsKey(field)) clean[field] = tab[field]?.DeepClone();
             var searchMedia = Text(tab, "searchMedia");
-            if (kind == "search" && searchMedia is ("images" or "videos")) clean["searchMedia"] = searchMedia;
+            if (kind != "settings" && searchMedia is ("images" or "videos")) clean["searchMedia"] = searchMedia;
             if (kind == "favorites")
             {
                 clean["favoriteType"] = Text(tab, "favoriteType") is "tag" or "artwork" ? Text(tab, "favoriteType") : "character";

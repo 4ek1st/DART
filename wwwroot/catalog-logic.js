@@ -78,7 +78,7 @@
       if (tab.selectedSources?.length && !sources.length && ['home', 'search'].includes(tab.kind)) return;
       const clean = Object.fromEntries(fields.filter(field => field in tab).map(field => [field, tab[field]]));
       const searchMedia = normalizeSearchMedia(tab.searchMedia);
-      if (tab.kind === 'search' && searchMedia !== 'all') clean.searchMedia = searchMedia;
+      if (tab.kind !== 'settings' && searchMedia !== 'all') clean.searchMedia = searchMedia;
       if (tab.kind === 'favorites') {
         clean.favoriteType = ['tag', 'artwork'].includes(tab.favoriteType) ? tab.favoriteType : 'character';
         clean.favoriteOrigin = tab.favoriteOrigin === 'system' ? 'system' : 'mine';
@@ -363,6 +363,12 @@
     return value === 'images' || value === 'videos' ? value : 'all';
   }
 
+  function artworkFeedMedia(tab, gridKey) {
+    if (tab?.kind === 'detail' && gridKey !== 'related' ||
+        tab?.kind === 'favorites' && tab.favoriteType !== 'artwork') return;
+    return tab?.searchMedia;
+  }
+
   function workMediaType(item) {
     return derived(mediaTypeCache, item, mediaTypeFields, () => {
       const files = item?.images || [];
@@ -380,7 +386,7 @@
 
   function filterSearchMedia(items, value) {
     const media = normalizeSearchMedia(value);
-    if (media === 'all') return items;
+    if (media === 'all' || !items.length) return items;
     const matches = items.filter(item => workMediaType(item) === media);
     return matches.length === items.length ? items : matches;
   }
@@ -2703,7 +2709,7 @@
     normalizeExcludedTags, hiddenAuthorKey, isAuthorHidden, isWorkHidden, filterWorks,
     sourceProvenance, workSources, mergeWorkMetadata, mergeDetailPages, artworkMedia, videoMimeType, previewMedia,
     mediaCacheKey, signedMediaExpired, renewWorkMedia, hydrateWorkMedia, needsVisualFingerprint, perceptualImageHash,
-    supportedSources, filterCatalogItems, catalogSort, normalizeSearchMedia, matchesSearchMedia, filterSearchMedia,
+    supportedSources, filterCatalogItems, catalogSort, normalizeSearchMedia, artworkFeedMedia, matchesSearchMedia, filterSearchMedia,
     cleanClientState, navigationSection,
     pickRelatedAnchor, relatedQueries, rankRelated, recommendationTags, recommendationTagGroups,
     isBroadRecommendationTag, orderRecommendationOtherTags,

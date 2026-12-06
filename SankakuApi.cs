@@ -91,14 +91,15 @@ internal sealed class SankakuApi(ISankakuSessionStore sessions, HttpClient? tran
         finally { authGate.Release(); }
     }
 
-    internal static string SearchPath(string query, int page, string rating, string sort) =>
-        "/v2/posts?lang=en&limit=24&page=" + ((long)page + 1) + "&tags=" + Uri.EscapeDataString(
+    internal static string SearchPath(string query, int page, string rating, string sort, int limit = 24) =>
+        "/v2/posts?lang=en&limit=" + limit + "&page=" + ((long)page + 1) + "&tags=" + Uri.EscapeDataString(
             (query + (rating switch { "general" => " rating:s", "explicit" => " rating:q,e",
                 "questionable" => " rating:q", "explicit-only" => " rating:e", _ => "" }) +
             (sort == "popular" ? " order:popularity" : "")).Trim());
 
     public Task<JsonDocument> PostsAsync(string query, int page, string rating, string sort,
-        CancellationToken cancellationToken) => GetAsync(SearchPath(query, page, rating, sort), cancellationToken);
+        CancellationToken cancellationToken, int limit = 24) =>
+        GetAsync(SearchPath(query, page, rating, sort, limit), cancellationToken);
 
     public Task<JsonDocument> PostAsync(string id, CancellationToken cancellationToken)
     {

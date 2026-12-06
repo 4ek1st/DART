@@ -25,7 +25,10 @@ records[7].contentHash = '112233445566778899aabbccddeeff00';
 const mirror = work(9007, 'danbooru', { contentHash: records[7].contentHash, fixturePixel: 1007 });
 records.splice(8, 0, mirror);
 const video = records.find(item => item.id === '1012');
-video.images = ['https://example.test/neutral-field.webm']; video.fixtureVideo = true;
+for (const item of [video, records.find(item => item.id === '1016')]) {
+  item.images = [`https://example.test/neutral-field-${item.id}.webm`];
+  item.fixtureVideo = true;
+}
 const gallery = records.find(item => item.id === '1020');
 gallery.images.push('https://example.test/gallery-second-neutral-field.svg');
 const seeds = Array.from({ length: 24 }, (_, index) => work(8000 + index, sources[index % 4]));
@@ -103,7 +106,9 @@ async function fixture(surface) {
       if (['/api/hidden-artworks', '/api/favorite-tags', '/api/favorite-artwork-groups', '/api/viewed-identities'].includes(url.pathname)) return json([]);
       if (url.pathname === '/api/search' || url.pathname === '/api/profile') {
         const selected = (url.searchParams.get('sources') || url.searchParams.get('source') || sources.join(',')).split(',');
-        return json({ name: 'Neutral Artist', items: records.filter(item => selected.includes(item.source)),
+        const media = url.searchParams.get('media');
+        return json({ name: 'Neutral Artist', items: records.filter(item => selected.includes(item.source) &&
+          (media === 'videos' ? item.fixtureVideo : media === 'images' ? !item.fixtureVideo : true)),
           errors: {}, notices: {}, hasMore: false, hasMoreSources: [] });
       }
       if (url.pathname === '/api/detail') return json(known.get(`${url.searchParams.get('source')}:${url.searchParams.get('id')}`) || {});
@@ -350,6 +355,46 @@ async function exercise(surface) {
         await arrow(page, surface, 'creator-strip-detail-next', 'ArrowRight', followingCreator, 'detail');
         await arrow(page, surface, 'creator-strip-detail-back', 'ArrowLeft', creator, 'detail');
         await page.locator(`.tab[data-tab="${sourceId}"]`).click(); await frames(page);
+      }
+    }
+    if (!ref) {
+      const filters = page.locator('.catalog-search-tools');
+      const media = mode => filters.locator(`[data-action="search-media"][data-media="${mode}"]`);
+      const switchTo = async mode => {
+        await media(mode).click();
+        await page.waitForFunction(mode => document.querySelector(`[data-media="${mode}"]`)?.getAttribute('aria-pressed') === 'true' &&
+          !currentTab().loading, mode);
+        await frames(page);
+      };
+      const before = await snapshot(page);
+      const videoCards = before.cards.filter(item => item.video);
+      const imageCards = before.cards.filter(item => !item.video);
+      await switchTo('videos');
+      const filtered = await snapshot(page);
+      check(filtered.cards.length >= 2 && filtered.cards.every(item => item.video), `${surface}:media-filter:video-only`);
+      check(filtered.cards.map(item => item.key).join() === videoCards.map(item => item.key).join(), `${surface}:media-filter:retained-order`);
+      if (surface === 'related')
+        check(filtered.viewer?.key === before.viewer?.key && filtered.viewer?.url === before.viewer?.url,
+          'related:media-filter:main-artwork-retained');
+      assert(filtered.cards.length >= 2, 'The fixture needs two visible videos to check viewer order');
+      await card(filtered.cards[0].key).hover();
+      await page.keyboard.press('Space');
+      await compare(page, surface, 'video-filter-space', filtered.cards[0], 'window');
+      await arrow(page, surface, 'video-filter-next', 'ArrowRight', filtered.cards[1], 'window');
+      await page.keyboard.press('Escape');
+      const currentRecent = surface === 'recent' ? await page.evaluate(() => recent.map(item => item.key)) : null;
+      await switchTo('images');
+      const pictures = await snapshot(page);
+      check(pictures.cards.length > 8 && pictures.cards.every(item => !item.video), `${surface}:media-filter:images-only`);
+      check(pictures.cards.map(item => item.key).join() === imageCards.map(item => item.key).join(), `${surface}:media-filter:image-order`);
+      await switchTo('all');
+      check((await snapshot(page)).cards.map(item => item.key).join() === (currentRecent || before.cards.map(item => item.key)).join(),
+        `${surface}:media-filter:all-restores-order`);
+      if (surface === 'favorites') {
+        for (const value of ['tag', 'character']) {
+          await page.locator(`[data-action="favorites-type"][data-value="${value}"]`).click();
+          check(await media('all').count() === 0, `favorites:media-filter:${value}-has-no-switch`);
+        }
       }
     }
     await page.screenshot({ path: path.join(output, `neutral-${surface}.png`) });

@@ -274,7 +274,9 @@ using (var state = JsonDocument.Parse((string)cleanState.Invoke(null, ["""
       {"kind":"search","searchMedia":"videos"},
       {"kind":"search","searchMedia":"images"},
       {"kind":"search","searchMedia":"unsupported"},
-      {"kind":"home","searchMedia":"videos"}]}}
+      {"kind":"home","searchMedia":"videos"},
+      {"kind":"bookmarks","searchMedia":"images"},
+      {"kind":"settings","searchMedia":"videos"}]}}
     """])!))
 {
     var session = state.RootElement.GetProperty("session");
@@ -282,9 +284,15 @@ using (var state = JsonDocument.Parse((string)cleanState.Invoke(null, ["""
     Expect(session.GetProperty("activeIndex").GetInt32() == 1 &&
         tabs[0].GetProperty("searchMedia").GetString() == "videos" &&
         tabs[1].GetProperty("searchMedia").GetString() == "images" &&
-        !tabs[2].TryGetProperty("searchMedia", out _) && !tabs[3].TryGetProperty("searchMedia", out _),
-        "Client state must restore only supported media filters on search tabs");
+        !tabs[2].TryGetProperty("searchMedia", out _) && tabs[3].GetProperty("searchMedia").GetString() == "videos" &&
+        tabs[4].GetProperty("searchMedia").GetString() == "images" && !tabs[5].TryGetProperty("searchMedia", out _),
+        "Client state must restore valid media filters on artwork tabs");
 }
+Expect(CatalogService.DanbooruMediaSearchTags("landscape rating:g order:score", "videos") ==
+    "landscape rating:g order:score filetype:mp4,webm" &&
+    CatalogService.DanbooruMediaSearchTags("landscape", "images") == "landscape -filetype:mp4,webm" &&
+    CatalogService.DanbooruMediaSearchTags("landscape", "all") == "landscape",
+    "Danbooru media search must retain query, rating and sort");
 foreach (var source in new[] { "danbooru", "gelbooru", "rule34" })
     Expect((bool)CallCatalog("IsValidFollow", new FollowRequest {
         Source = source, ArtistId = "artist", Name = "Artist" })!, "Supported follow was rejected");
@@ -730,7 +738,7 @@ if (Environment.GetEnvironmentVariable("ARTCATALOG_LIVE_RULE34_PROBE") == "1")
     foreach (var tag in new[] { "shroobqueen", "guyenuangri", "garapagosunekko" })
     {
         var liveTask = (Task<SearchResponse>)searchMethod.Invoke(liveCatalog,
-            [tag, 0, new[] { "rule34" }, "all", "recent", "illustrations", CancellationToken.None, null])!;
+            [tag, 0, new[] { "rule34" }, "all", "recent", "illustrations", CancellationToken.None, null, "all"])!;
         var liveResult = await liveTask;
         Expect(liveResult.Errors.Count == 0, $"Live Rule34 query failed for {tag}");
         Expect(tag == "garapagosunekko" ? liveResult.Items.Count > 0 : liveResult.Items.Count == 0,

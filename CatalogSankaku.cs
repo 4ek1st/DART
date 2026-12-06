@@ -77,9 +77,10 @@ internal sealed partial class CatalogService
     }
 
     private async Task<SourcePage> SearchSankakuAsync(string query, int page, string rating,
-        string sort, CancellationToken cancellationToken)
+        string sort, CancellationToken cancellationToken, string media = "all")
     {
-        using var json = await Sankaku.PostsAsync(query, page, rating, sort, cancellationToken);
+        var limit = media switch { "videos" => 80, "images" => 48, _ => 24 };
+        using var json = await Sankaku.PostsAsync(query, page, rating, sort, cancellationToken, limit);
         var posts = json.RootElement;
         if (posts.ValueKind == JsonValueKind.Object && posts.TryGetProperty("data", out var data)) posts = data;
         if (posts.ValueKind != JsonValueKind.Array)

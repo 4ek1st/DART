@@ -79,9 +79,10 @@ internal static class Program
             var rating = context.Request.Query["rating"].ToString();
             var sort = context.Request.Query["sort"].ToString();
             var kind = context.Request.Query["kind"].ToString();
+            var media = context.Request.Query["media"].ToString();
             var sourcePages = CatalogService.ParseSourcePages(context.Request.Query["pages"].ToString());
             return Results.Ok(await catalog.SearchAsync(query, page, sources, rating, sort, kind,
-                context.RequestAborted, sourcePages));
+                context.RequestAborted, sourcePages, media));
         });
 
         app.MapGet("/api/tags", async (HttpContext context, CatalogService catalog) =>
@@ -96,13 +97,14 @@ internal static class Program
             var source = context.Request.Query["source"].ToString();
             var artistId = context.Request.Query["artist"].ToString();
             var rating = context.Request.Query["rating"].ToString();
+            var media = context.Request.Query["media"].ToString();
             var page = int.TryParse(context.Request.Query["page"], out var number)
                 ? Math.Clamp(number, 0, 100) : 0;
             if (!CatalogState.IsSupported(source) || artistId.Length > 100) return Results.BadRequest();
             try
             {
                 var profile = await catalog.GetProfileAsync(source, artistId, page,
-                    rating, context.RequestAborted);
+                    rating, context.RequestAborted, media);
                 return profile is null ? Results.NotFound() : Results.Ok(profile);
             }
             catch (DanbooruRequestException ex)

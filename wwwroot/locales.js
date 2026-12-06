@@ -266,7 +266,7 @@ SFW|Обычные|SFW
 Normal mode|Обычный режим|Normaler Modus
 All images|Все изображения|Alle Bilder
 All|Все|Alle
-Search filters|Фильтры поиска|Suchfilter
+Artwork filters|Фильтры работ|Werkfilter
 Rating|Рейтинг|Bewertung
 All ratings|Любой рейтинг|Alle Bewertungen
 Media type|Тип медиа|Medientyp

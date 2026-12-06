@@ -558,13 +558,16 @@
           ${card.cover ? `<small class="favorite-preview-origin">${t(coverLabel)}</small>` : ''}</div>`;
       };
       const summary = tab.favoriteSummary;
+      const categories = `<div class="source-filters control-group favorites-category" aria-label="${t('Favorite category')}">
+        ${['character','tag','artwork'].map((value,i)=>choose('type',value,['Characters','Tags','Artworks'][i],type===value)).join('')}</div>`;
+      const filters = type === 'artwork' && deps.renderArtworkFilters
+        ? deps.renderArtworkFilters(tab, categories)
+        : `<div class="search-tools favorites-filters">${categories}
+          ${type !== 'artwork' ? `<div class="source-filters control-group favorites-origin" aria-label="${t('Collection')}">${choose('origin','mine','Mine',origin==='mine')}${choose('origin','system','System picks',origin==='system')}</div>` : ''}</div>`;
       return `<section class="content favorites-page"><div class="section-head"><h1>Favorites</h1>
         ${type !== 'artwork' ? button('add',t('Add Favorite'),`class="filter-button" aria-expanded="${!!tab.favoriteAdding}"`) : ''}</div>
         <p class="subtitle">Favorite characters, tags and artworks</p>
-        <div class="search-tools favorites-filters"><div class="source-filters control-group favorites-category" aria-label="${t('Favorite category')}">
-          ${['character','tag','artwork'].map((value,i)=>choose('type',value,['Characters','Tags','Artworks'][i],type===value)).join('')}</div>
-          ${type !== 'artwork' ? `<div class="source-filters control-group favorites-origin" aria-label="${t('Collection')}">${choose('origin','mine','Mine',origin==='mine')}${choose('origin','system','System picks',origin==='system')}</div>` : ''}
-          ${type === 'artwork' ? `<div class="source-filters control-group favorites-rating" aria-label="${t('Rating')}">${['general','explicit','all'].map((value,i)=>choose('rating',value,['SFW','NSFW','All images'][i],tab.rating===value)).join('')}</div>` : ''}</div>
+        ${filters}
         ${tab.favoriteAdding && type !== 'artwork' ? `<form class="favorites-add-form"><label for="favorite-new-tag">${t(type==='character'?'Character tag':'Content tag')}</label>
           <div><input id="favorite-new-tag" name="tag" required maxlength="100" autocomplete="off" placeholder="${type==='character'?'fern_(sousou_no_frieren)':'rain'}" value="${escape(tab.favoriteDraft||'')}" data-no-i18n>
           <button type="submit" class="primary-button">${t('Add Favorite')}</button>${button('cancel',t('Cancel'),'class="secondary-button"')}</div>

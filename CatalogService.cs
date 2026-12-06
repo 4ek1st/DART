@@ -120,6 +120,7 @@ public sealed class SearchSourceStats
     public int Unavailable { get; set; }
     public int RatingFiltered { get; set; }
     public int TagFiltered { get; set; }
+    public int MediaFiltered { get; set; }
     public int Returned { get; set; }
 }
 
@@ -230,9 +231,11 @@ internal sealed partial class CatalogService(LocalStore store)
 
     public async Task<SearchResponse> SearchAsync(string query, int page, string[] sources,
         string rating, string sort, string kind,
-        CancellationToken cancellationToken, IReadOnlyDictionary<string, int>? sourcePages = null)
+        CancellationToken cancellationToken, IReadOnlyDictionary<string, int>? sourcePages = null,
+        string media = "all")
     {
         rating = NormalizeRating(rating);
+        media = NormalizeMedia(media);
         if (rating == "none") return new SearchResponse { Page = page };
         sort = sort == "popular" ? "popular" : "recent";
         kind = "illustrations";
@@ -243,7 +246,7 @@ internal sealed partial class CatalogService(LocalStore store)
         var requestedPages = selected.ToDictionary(source => source,
             source => sourcePages is not null && sourcePages.TryGetValue(source, out var custom)
                 ? custom : page);
-        var cacheKey = $"{query}\n{rating}\n{sort}\n{kind}\n" +
+        var cacheKey = $"{query}\n{rating}\n{sort}\n{kind}\n{media}\n" +
             string.Join(',', selected.Select(source => $"{source}:{requestedPages[source]}"));
         if (selected.Contains("sankaku"))
             cacheKey += "\n" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
@@ -267,10 +270,10 @@ internal sealed partial class CatalogService(LocalStore store)
                 {
                     sourcePage = source switch
                     {
-                        "danbooru" => await SearchDanbooruAsync(query, requestedPages[source], rating, sort, token),
-                        "gelbooru" => await SearchGelbooruAsync(query, requestedPages[source], rating, sort, token),
-                        "rule34" => await SearchRule34Async(query, requestedPages[source], rating, sort, token),
-                        "sankaku" => await SearchSankakuAsync(query, requestedPages[source], rating, sort, token),
+                        "danbooru" => await SearchDanbooruAsync(query, requestedPages[source], rating, sort, token, media),
+                        "gelbooru" => await SearchGelbooruAsync(query, requestedPages[source], rating, sort, token, media: media),
+                        "rule34" => await SearchRule34Async(query, requestedPages[source], rating, sort, token, media: media),
+                        "sankaku" => await SearchSankakuAsync(query, requestedPages[source], rating, sort, token, media),
                         _ => throw new InvalidOperationException("Источник не поддерживается.")
                     };
                 }
@@ -296,7 +299,6 @@ internal sealed partial class CatalogService(LocalStore store)
             }
         });
         var responses = await Task.WhenAll(tasks);
-        await TryEnrichArtistTagsAsync(responses.SelectMany(response => response.Page.Items), cancellationToken);
         var buckets = new List<CatalogItem>[responses.Length];
         for (var responseIndex = 0; responseIndex < responses.Length; responseIndex++)
         {
@@ -304,19 +306,21 @@ internal sealed partial class CatalogService(LocalStore store)
             var received = response.Page.Items;
             // Some booru endpoints silently ignore unknown tags and return their
             // latest posts. Verify literal search terms against the returned tags.
-            buckets[responseIndex] = query.Length == 0 || response.Source == "sankaku"
+            var matches = query.Length == 0 || response.Source == "sankaku"
                 ? received : received.Where(item => MatchesSearchTags(item, response.Page.MatchQuery ?? query)).ToList();
+            var filtered = buckets[responseIndex] = FilterSearchMedia(matches, media);
             if (response.Error is null)
                 result.SourceStats[response.Source] = new SearchSourceStats
                 {
                     Received = response.Page.ReceivedCount ?? received.Count,
                     Unavailable = response.Page.UnavailableCount,
                     RatingFiltered = response.Page.RatingFilteredCount,
-                    TagFiltered = received.Count - buckets[responseIndex].Count,
-                    Returned = buckets[responseIndex].Count
+                    TagFiltered = received.Count - matches.Count,
+                    MediaFiltered = matches.Count - filtered.Count,
+                    Returned = filtered.Count
                 };
             if (response.Page.HasMore &&
-                (received.Count == 0 || buckets[responseIndex].Count > 0))
+                (received.Count == 0 || matches.Count > 0))
                 result.HasMoreSources.Add(response.Source);
             if (response.Error is not null) result.Errors[response.Source] = response.Error;
             var retryAt = response.RetryAt;
@@ -332,6 +336,7 @@ internal sealed partial class CatalogService(LocalStore store)
         for (var index = 0; buckets.Any(bucket => bucket.Count > index); index++)
             foreach (var bucket in buckets)
                 if (bucket.Count > index) result.Items.Add(bucket[index]);
+        await TryEnrichArtistTagsAsync(result.Items, cancellationToken);
         await EnrichCrossSourceHashesAsync(result.Items, cancellationToken);
         if (result.Errors.Count == 0)
         {
@@ -646,6 +651,16 @@ internal sealed partial class CatalogService(LocalStore store)
     private static string NormalizeRating(string rating) =>
         rating is "explicit" or "all" or "questionable" or "explicit-only" or "none" ? rating : "general";
 
+    private static string NormalizeMedia(string media) => media is "images" or "videos" ? media : "all";
+
+    private static List<CatalogItem> FilterSearchMedia(List<CatalogItem> items, string media) =>
+        media == "all" ? items : items.Where(item =>
+        {
+            var video = item.Images.Any(ValidVideoFileUrl) ||
+                item.Images.Count == 0 && ValidVideoFileUrl(item.Thumbnail);
+            return media == "videos" ? video : !video && item.Images.Any(url => url.Length > 0);
+        }).ToList();
+
     private static bool RatingMatches(CatalogItem item, string rating) => rating switch
     {
         "all" => true,
@@ -672,6 +687,17 @@ internal sealed partial class CatalogService(LocalStore store)
         };
         return string.Join(' ', new[] { query, ratingTag,
             sort == "popular" ? "order:score" : "" }.Where(part => part.Length > 0));
+    }
+
+    internal static string DanbooruMediaSearchTags(string tags, string media)
+    {
+        // Danbooru supports an exact, uncounted filetype metatag with an OR list.
+        return media switch
+        {
+            "videos" => (tags + " filetype:mp4,webm").TrimStart(),
+            "images" => (tags + " -filetype:mp4,webm").TrimStart(),
+            _ => tags
+        };
     }
 
     private static string BuildBooruSearchTags(string query, string ratingTag,
@@ -792,9 +818,9 @@ internal sealed partial class CatalogService(LocalStore store)
 
     private static async Task<SourcePage> SearchDanbooruAsync(string query, int page,
         string rating, string sort,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string media = "all")
     {
-        var tags = BuildDanbooruSearchTags(query, rating, sort);
+        var tags = DanbooruMediaSearchTags(BuildDanbooruSearchTags(query, rating, sort), media);
         var uri = $"https://danbooru.donmai.us/posts.json?limit=24&page={page + 1}&tags={Uri.EscapeDataString(tags)}";
         using var json = await GetJsonAsync(uri, cancellationToken);
         return ReadBooruPage(json.RootElement, MapDanbooru, rating, 24);
@@ -813,7 +839,8 @@ internal sealed partial class CatalogService(LocalStore store)
     }
 
     private async Task<SourcePage> SearchGelbooruAsync(string query, int page,
-        string rating, string sort, CancellationToken cancellationToken, string? id = null)
+        string rating, string sort, CancellationToken cancellationToken, string? id = null,
+        string media = "all")
     {
         var credentials = store.GetGelbooruCredentials();
         if (string.IsNullOrWhiteSpace(credentials.UserId) ||
@@ -821,7 +848,8 @@ internal sealed partial class CatalogService(LocalStore store)
             throw new InvalidOperationException("Укажите user ID и API key Gelbooru в настройках.");
 
         var uri = new StringBuilder("https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1");
-        uri.Append("&limit=24&pid=").Append(page);
+        var limit = media switch { "videos" => 96, "images" => 48, _ => 24 };
+        uri.Append("&limit=").Append(limit).Append("&pid=").Append(page);
         if (id is not null) uri.Append("&id=").Append(Uri.EscapeDataString(id));
         if (id is null)
         {
@@ -835,14 +863,15 @@ internal sealed partial class CatalogService(LocalStore store)
         using var json = await GetJsonAsync(uri.ToString(), cancellationToken);
         if (!json.RootElement.TryGetProperty("post", out var posts) ||
             posts.ValueKind != JsonValueKind.Array) return new SourcePage([], false);
-        var result = ReadBooruPage(posts, MapGelbooru, id is not null ? "all" : rating, 24);
+        var result = ReadBooruPage(posts, MapGelbooru, id is not null ? "all" : rating, limit);
         if (id is null && query.Length > 0 && result.Items.Any(item => !MatchesSearchTags(item, query)))
             result = result with { MatchQuery = await gelbooruAliases.ResolveQueryAsync(query, result.Items, cancellationToken) };
         return result;
     }
 
     private async Task<SourcePage> SearchRule34Async(string query, int page,
-        string rating, string sort, CancellationToken cancellationToken, string? id = null)
+        string rating, string sort, CancellationToken cancellationToken, string? id = null,
+        string media = "all")
     {
         var credentials = store.GetRule34Credentials();
         if (string.IsNullOrWhiteSpace(credentials.UserId) ||
@@ -850,7 +879,8 @@ internal sealed partial class CatalogService(LocalStore store)
             throw new InvalidOperationException("Укажите user ID и API key Rule34 в настройках.");
 
         var uri = new StringBuilder("https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&fields=tag_info");
-        uri.Append("&limit=48&pid=").Append(page);
+        var limit = media == "videos" ? 96 : 48;
+        uri.Append("&limit=").Append(limit).Append("&pid=").Append(page);
         if (id is not null) uri.Append("&id=").Append(Uri.EscapeDataString(id));
         else
         {
@@ -868,7 +898,7 @@ internal sealed partial class CatalogService(LocalStore store)
             root.ValueKind == JsonValueKind.Object && root.TryGetProperty("post", out var found)
                 ? found : default;
         if (posts.ValueKind != JsonValueKind.Array) return new SourcePage([], false);
-        return ReadBooruPage(posts, MapRule34, id is not null ? "all" : rating, 48);
+        return ReadBooruPage(posts, MapRule34, id is not null ? "all" : rating, limit);
     }
 
     private static string? Rule34ApiFailure(JsonElement root)
@@ -1037,57 +1067,60 @@ internal sealed partial class CatalogService(LocalStore store)
     }
 
     public async Task<ProfileResponse?> GetProfileAsync(string source, string artistId,
-        int page, string rating, CancellationToken cancellationToken)
+        int page, string rating, CancellationToken cancellationToken, string media = "all")
     {
         rating = NormalizeRating(rating);
+        media = NormalizeMedia(media);
         if (rating == "none") return new ProfileResponse { Page = page, Source = source };
         if (source == "sankaku" && ValidArtistTag(artistId))
         {
             var query = "user:" + artistId.Replace(' ', '_');
-            var listing = await SearchSankakuAsync(query, page, rating, "recent", cancellationToken);
+            var listing = await SearchSankakuAsync(query, page, rating, "recent", cancellationToken, media);
             return new ProfileResponse
             {
                 Source = source, Role = "Загрузил на Sankaku", Name = artistId, Page = page,
                 Url = "https://sankaku.app/?tags=" + Uri.EscapeDataString(query),
-                Items = listing.Items, HasMore = listing.HasMore,
+                Items = FilterSearchMedia(listing.Items, media), HasMore = listing.HasMore,
                 Notices = listing.Notice is null ? [] : new() { [source] = listing.Notice }
             };
         }
         if (source == "danbooru" && ValidArtistTag(artistId))
         {
-            var listing = await SearchDanbooruAsync(artistId, page, rating, "recent", cancellationToken);
+            var listing = await SearchDanbooruAsync(artistId, page, rating, "recent", cancellationToken, media);
             return new ProfileResponse
             {
                 Source = source, Role = CatalogCredits.RoleLabel(CatalogCredits.RoleForTag(artistId)),
                 Name = artistId.Replace('_', ' '), Page = page,
                 Url = "https://danbooru.donmai.us/posts?tags=" + Uri.EscapeDataString(artistId),
-                Items = listing.Items, HasMore = listing.HasMore
+                Items = FilterSearchMedia(listing.Items, media), HasMore = listing.HasMore
             };
         }
         if (source == "gelbooru" && ValidArtistTag(artistId))
         {
             var query = "user:" + artistId.Replace(' ', '_');
-            var listing = await SearchGelbooruAsync(query, page, rating, "recent", cancellationToken);
-            await TryEnrichArtistTagsAsync(listing.Items, cancellationToken);
+            var listing = await SearchGelbooruAsync(query, page, rating, "recent", cancellationToken, media: media);
+            var items = FilterSearchMedia(listing.Items, media);
+            await TryEnrichArtistTagsAsync(items, cancellationToken);
             return new ProfileResponse
             {
                 Source = source, Role = "Загрузил на Gelbooru", Name = artistId, Page = page,
                 Url = "https://gelbooru.com/index.php?page=post&s=list&tags=" +
                     Uri.EscapeDataString(query),
-                Items = listing.Items, HasMore = listing.HasMore
+                Items = items, HasMore = listing.HasMore
             };
         }
         if (source == "rule34" && ValidArtistTag(artistId))
         {
             var query = "user:" + artistId.Replace(' ', '_');
-            var listing = await SearchRule34Async(query, page, rating, "recent", cancellationToken);
-            await TryEnrichArtistTagsAsync(listing.Items, cancellationToken);
+            var listing = await SearchRule34Async(query, page, rating, "recent", cancellationToken, media: media);
+            var items = FilterSearchMedia(listing.Items, media);
+            await TryEnrichArtistTagsAsync(items, cancellationToken);
             return new ProfileResponse
             {
                 Source = source, Role = "Загрузил на Rule34", Name = artistId, Page = page,
                 Url = "https://rule34.xxx/index.php?page=post&s=list&tags=" +
                     Uri.EscapeDataString(query),
-                Items = listing.Items, HasMore = listing.HasMore
+                Items = items, HasMore = listing.HasMore
             };
         }
         return null;
