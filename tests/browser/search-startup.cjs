@@ -35,6 +35,11 @@ async function fixture(label, kind, gates = {}) {
       if (url.pathname === '/api/recommendation-tag-preferences') return send({ preferences: {}, initialized: true });
       if (url.pathname === '/api/hidden-artworks') return send(kind === 'home' ? [works[0]] : []);
       if (url.pathname === '/api/favorite-artworks') return send([works[1]]);
+      if (url.pathname === '/api/likes' && gates.savedHistory) return send([works[2]]);
+      if (url.pathname === '/api/viewed-identities' && request.method() === 'POST' && gates.savedHistory) {
+        held.add('savedHistory'); await gates.savedHistory.promise;
+        return send({});
+      }
       if (['/api/likes', '/api/bookmarks', '/api/viewed-identities', '/api/favorite-tags', '/api/favorite-artwork-groups', '/api/follows', '/api/tags'].includes(url.pathname)) return send([]);
       if (url.pathname === '/api/search') {
         const page = pages++;
@@ -59,8 +64,9 @@ async function fixture(label, kind, gates = {}) {
 (async () => {
   try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.DART_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
-    const optional = deferred(), hidden = deferred();
-    const boot = await fixture('startup', 'home', { '/api/favorite-artworks': optional, '/api/hidden-artworks': hidden });
+    const optional = deferred(), hidden = deferred(), savedHistory = deferred();
+    const boot = await fixture('startup', 'home', { '/api/favorite-artworks': optional,
+      '/api/hidden-artworks': hidden, savedHistory });
     try {
       await boot.page.goto('http://dart-neutral.test/');
       for (let i = 0; i < 100 && !boot.held.has('/api/hidden-artworks'); i++) await boot.page.waitForTimeout(20);
@@ -70,11 +76,18 @@ async function fixture(label, kind, gates = {}) {
       await boot.page.waitForFunction(() => currentTab()?.kind === 'home' && main.querySelector('article.card'));
       report.readyWhileOptionalHeldMs = performance.now() - started;
       assert.equal(await boot.page.locator('article.card[data-work-key="danbooru:5000"]').count(), 0, 'Hidden work cannot flash into Home');
+      assert.equal(await boot.page.locator('article.card[data-work-key="danbooru:5002"]').count(), 0,
+        'The first results hide the saved work while its history write is held');
+      assert.equal(await boot.page.evaluate(() => viewedTokens.has('key:danbooru:5002')), false);
+      for (let i = 0; i < 100 && !boot.held.has('savedHistory'); i++) await boot.page.waitForTimeout(20);
+      assert(boot.held.has('savedHistory'));
+      savedHistory.resolve();
+      await boot.page.waitForFunction(() => viewedTokens.has('key:danbooru:5002'));
       assert.equal(await boot.page.evaluate(() => favoritesController().artworks().length), 0);
       optional.resolve(); await boot.page.waitForFunction(() => favoritesController().artworks().length === 1);
       assert.equal(await boot.page.evaluate(() => currentTab().kind), 'home');
-      report.checks.push('Home starts with optional collection held, respects hidden-work gate, and accepts late collection data');
-    } finally { optional.resolve(); hidden.resolve(); await boot.context.close(); }
+      report.checks.push('Home starts with the optional collection and saved history write held, and hides saved and manually hidden works on the first grid');
+    } finally { optional.resolve(); hidden.resolve(); savedHistory.resolve(); await boot.context.close(); }
 
     const pagination = deferred(), edit = await fixture('search', 'search', { pagination });
     try {

@@ -167,6 +167,72 @@ test('artwork snapshots preserve independent pagination for the other pageable f
   }
 });
 
+test('a detached profile preserves the displayed order by aliases without copying cached artwork metadata', () => {
+  const f = fixture();
+  const first = work('danbooru', 1), second = work('danbooru', 2);
+  const cover = { ...second, memberKeys: [second.key, 'gelbooru:20'] };
+  // The cache owns display-only artwork copies and the raw feed owns the API records.
+  const base = [{ ...first }, cover];
+  const live = { kind: 'profile', items: [first, second], profileGridItems: [cover, first],
+    curationViews: new Map([['profile', { signature: '', newSignature: '', base, items: [cover, first] }]]) };
+  const copy = f.context.copyArtworkSource(live);
+  assert.equal(live.curationViews.get('profile').base, base);
+  assert.equal(live.profileGridItems[0], cover);
+  assert.equal(copy.curationViews.get('profile').base, undefined);
+  const pairs = [copy.profileGridItems, copy.curationViews.get('profile').items];
+  cover.memberKeys.splice(1);
+  first.images.push('https://example.org/other.png');
+  for (const previous of pairs) {
+    assert.equal(previous[0].images, undefined);
+    const alias = work('gelbooru', 20), incoming = [first, alias];
+    assert.deepEqual(CatalogLogic.stableFeedItems(previous, incoming), [alias, first]);
+  }
+  assert.equal(copy.items[0].images.length, 1);
+});
+
+test('viewer paging snapshots a settled publication once and keeps cursors when only they advance', async () => {
+  const f = fixture();
+  const live = Object.assign(f.tab, { kind: 'search', items: [work('danbooru', 1)],
+    artworkLists: new Map(), sourcePages: { danbooru: 4 }, hasMore: true });
+  let additions = [work('danbooru', 2)], copies = 0;
+  f.context.structuredClone = value => { copies++; return structuredClone(value); };
+  f.context.loadSearch = async () => {
+    if (additions.length) live.items = [...live.items, ...additions];
+    live.sourcePages.danbooru++;
+  };
+  const route = f.context.createArtworkRoute(live, live.items[0]);
+  assert.equal(copies, 1);
+  await f.context.loadArtworkSource(route);
+  await settle();
+  assert.equal(copies, 2);
+  assert.equal(f.context.artworkSourceItems(route)[0].key, 'danbooru:2');
+  assert.equal(copies, 2, 'reading the completed page reuses its checkpoint');
+  assert.equal(route.backup.sourcePages.danbooru, 5);
+  additions = [];
+  await f.context.loadArtworkSource(route);
+  assert.equal(copies, 3);
+  assert.equal(route.backup.sourcePages.danbooru, 6, 'metadata-only pages must advance the detached cursor');
+  live.items.push(work('danbooru', 3));
+  assert.equal(f.context.artworkSourceItems(route)[0].key, 'danbooru:3');
+  assert.equal(copies, 4, 'in-place appends still refresh the independently owned snapshot');
+});
+
+test('paging an old generation cannot overwrite the backup after a source filter changes', async () => {
+  const f = fixture();
+  const live = Object.assign(f.tab, { kind: 'search', query: 'landscape',
+    items: [work('danbooru', 1)], sourcePages: { danbooru: 2 }, hasMore: true });
+  let complete;
+  f.context.loadSearch = () => new Promise(resolve => { complete = resolve; });
+  const route = f.context.createArtworkRoute(live, live.items[0]);
+  const pending = f.context.loadArtworkSource(route);
+  live.query = 'portrait'; live.sourcePages = { danbooru: 99 };
+  complete();
+  await pending;
+  const detached = f.context.artworkRouteSource(route);
+  assert.equal(detached.query, 'landscape');
+  assert.equal(detached.sourcePages.danbooru, 2);
+});
+
 test('an unexpected uncloneable field is surfaced without replacing the feed with an items-only snapshot', () => {
   const f = fixture();
   const live = { kind: 'follows', followStreams: [{ nextPage: 3, buffer: [] }],

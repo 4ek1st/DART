@@ -1818,24 +1818,66 @@ async function loadViewedTokens() {
 }
 
 async function recordViewedWorks(items) {
-  const incoming = [...new Set((items || []).flatMap(CatalogLogic.workHistoryTokens))]
-    .filter(token => !viewedTokens.has(token) && !viewedPending.has(token));
-  if (!incoming.length) return;
-  for (const token of incoming) viewedPending.add(token);
-  scheduleRelatedKnownRefresh();
-  try {
-    for (let index = 0; index < incoming.length; index += 60) {
-      const batch = incoming.slice(index, index + 60);
-      await request('/api/viewed-identities', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(batch) });
-      for (const token of batch) viewedTokens.add(token);
+  return recordViewedTokens(new Set((items || []).flatMap(CatalogLogic.workHistoryTokens)));
+}
+
+async function recordViewedTokens(tokens, priority) {
+  let batch = [], serializedBytes = 2, wrote = false;
+  const write = async () => {
+    scheduleRelatedKnownRefresh();
+    await request('/api/viewed-identities', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(batch), priority });
+    wrote = true;
+    for (const token of batch) {
+      viewedTokens.add(token);
+      viewedPending.delete(token);
     }
+    batch = [];
+    serializedBytes = 2;
+  };
+  try {
+    for (const token of tokens) {
+      if (viewedTokens.has(token) || viewedPending.has(token)) continue;
+      // Three bytes per UTF-16 code unit bounds the encoded JSON without
+      // allocating a second full request body to calculate its size.
+      const bytes = JSON.stringify(token).length * 3 + 1;
+      if (batch.length === 200 || serializedBytes + bytes > 20_000) await write();
+      if (viewedTokens.has(token) || viewedPending.has(token)) continue;
+      viewedPending.add(token);
+      batch.push(token);
+      serializedBytes += bytes;
+    }
+    if (batch.length) await write();
+    return true;
   } catch { toast('Историю просмотренных работ не удалось сохранить'); }
   finally {
-    for (const token of incoming) viewedPending.delete(token);
-    scheduleRelatedKnownRefresh();
+    for (const token of batch) viewedPending.delete(token);
+    if (batch.length || wrote) scheduleRelatedKnownRefresh();
   }
+  return false;
+}
+
+async function backfillSavedViewHistory(collections) {
+  const yieldToUi = () => new Promise(resolve => setTimeout(resolve, 0));
+  // Saved works are already included in knownWorkTokens from the first render.
+  // Persist their history separately and yield between scans of dense records.
+  await yieldToUi();
+  let deadline = performance.now() + 5;
+  const tokens = new Set();
+  for (const items of collections) for (const item of items) {
+    for (const token of CatalogLogic.workHistoryTokens(item))
+      if (!viewedTokens.has(token) && !viewedPending.has(token)) tokens.add(token);
+    if (tokens.size >= 200) {
+      if (!await recordViewedTokens(tokens, 'background')) return;
+      tokens.clear();
+    }
+    if (performance.now() >= deadline) {
+      await yieldToUi();
+      deadline = performance.now() + 5;
+    }
+  }
+  await recordViewedTokens(tokens, 'background');
 }
 
 async function refreshFollows() {
@@ -3648,6 +3690,13 @@ function copyArtworkSource(source) {
     !['followCacheWrites', 'followComputed', 'followPublication'].includes(key) &&
     typeof value !== 'function' && typeof value?.then !== 'function'));
   if (source.kind === 'follows') plain.items = artworkFollowItems(source);
+  // The detached feed needs the previous order. Its raw records and the
+  // viewer's displayed work already carry the full media and tag metadata.
+  const orderKeys = items => items.map(({ key, memberKeys }) => ({ key, memberKeys }));
+  if (plain.curationViews?.size) plain.curationViews = new Map(
+    Array.from(plain.curationViews, ([key, { signature, newSignature, items }]) =>
+      [key, { signature, newSignature, items: orderKeys(items) }]));
+  if (plain.profileGridItems?.length) plain.profileGridItems = orderKeys(plain.profileGridItems);
   const copy = structuredClone(plain);
   if (copy.followPagingStreams) {
     copy.followStreams = [...new Map([...copy.followPagingStreams, ...(copy.followStreams || [])]
@@ -3667,6 +3716,18 @@ function artworkFollowItems(source) {
     ? cached.feed.items : source.items || [];
 }
 
+function artworkSourceRaw(source, list) {
+  return list === 'related' ? source.related || [] : source.kind === 'recent' ? recent :
+    source.kind === 'follows' ? artworkFollowItems(source) : source.items || [];
+}
+
+function checkpointArtworkSource(route, source, raw = artworkSourceRaw(source, route.list)) {
+  route.backup = copyArtworkSource(source);
+  route.checkpointRaw = typeof WeakRef === 'function' ? new WeakRef(raw) : { deref: () => raw };
+  route.checkpointLength = raw.length;
+  route.checkpointRevision = CatalogLogic.groupingRevision(raw);
+}
+
 function artworkRouteSource(route) {
   if (!route.source.artworkDetached) {
     const sameGeneration = artworkSourceSignature(route.source) === route.signature;
@@ -3680,9 +3741,7 @@ function artworkRouteSource(route) {
 
 function artworkSourceItems(route) {
   const source = artworkRouteSource(route);
-  const raw = route.list === 'related' ? source.related || [] :
-    source.kind === 'recent' ? recent : source.kind === 'follows'
-      ? artworkFollowItems(source) : source.items || [];
+  const raw = artworkSourceRaw(source, route.list);
   const publication = source.items;
   const publicationRevision = CatalogLogic.groupingRevision(publication);
   // Following publishes a separate visible array containing the canonical
@@ -3711,8 +3770,12 @@ function artworkSourceItems(route) {
   route.readGroupingRevision = groupingRevision;
   route.readPublication = publication; route.readPublicationRevision = publicationRevision;
   route.readVersions = new Map(raw.map(item => [item.key, item]));
-  if (added && !source.artworkDetached && !source.loading && !source.followLoadingMore && !source.relatedLoading)
-    route.backup = copyArtworkSource(source);
+  // The page completion may have already captured this settled publication.
+  if (added && !route.activePageCheckpoints && !source.artworkDetached &&
+      !source.loading && !source.followLoadingMore && !source.relatedLoading &&
+      (route.checkpointRaw?.deref() !== raw || route.checkpointLength !== raw.length ||
+        route.checkpointRevision !== groupingRevision))
+    checkpointArtworkSource(route, source, raw);
   const bufferedKeys = new Set((route.engine?.items || []).flatMap(item => [item.key, ...(item.memberKeys || [])]));
   // A repeated listing may become known only after its detail/hash is learned.
   // Preserve its metadata for buffered slots so grouping can remove the stale
@@ -3858,6 +3921,7 @@ async function loadArtworkSource(route) {
   const advanced = () => artworkSourceItems(route).some(item =>
     ![item.key, ...(item.memberKeys || [])].some(key => previous.has(key)));
   if (route.disposed) throw new Error('Artwork source unavailable');
+  route.activePageCheckpoints = (route.activePageCheckpoints || 0) + 1;
   const loading = (async () => {
   if (route.list === 'related') {
     if (source.relatedStarted && (source.relatedError || Object.keys(source.relatedPaused || {}).length)) {
@@ -3896,8 +3960,12 @@ async function loadArtworkSource(route) {
       throw new Error('Catalog source unavailable');
   }
   source.started = true;
-  if (!source.artworkDetached) route.backup = copyArtworkSource(source);
-  })();
+  })().finally(() => {
+    route.activePageCheckpoints--;
+    if (!route.disposed && route.source === source && !source.artworkDetached &&
+        artworkSourceSignature(source) === route.signature)
+      checkpointArtworkSource(route, source);
+  });
   let settled = false, failure;
   const completion = loading.then(() => { settled = true; }, error => { failure = error; settled = true; });
   // A page belongs to multiple providers. Release a waiting Next/prefetch as
@@ -3943,8 +4011,7 @@ function createArtworkRoute(from, item, origin = null) {
     rating: ratingFilterFor(from.item), items: [], errors: {}, hasMore: true,
     selectedSources: [...defaultSources], page: 0, loading: false };
   const pageable = !['likes', 'bookmarks', 'recent', 'favorites'].includes(source.kind);
-  const raw = list === 'related' ? source.related || [] : source.kind === 'recent' ? recent :
-    source.kind === 'follows' ? artworkFollowItems(source) : source.items || [];
+  const raw = artworkSourceRaw(source, list);
   const route = { source, signature: artworkSourceSignature(source),
     searchMedia: CatalogLogic.artworkFeedMedia(source, list),
     returnOrigin: { source: returnSource, signature: artworkSourceSignature(returnSource),
@@ -5306,35 +5373,30 @@ function renderSearch(tab) {
   const blockedQuery = queryBlockedByFilters(tab.query);
   const favoriteTag = CatalogLogic.favoriteTagFromQuery(tab.query);
   const title = tab.rating === 'explicit' ? 'NSFW иллюстрации' : 'Иллюстрации';
+  const showSummary = !blockedQuery && (tab.items.length || Object.keys(tab.searchPageStats || {}).length);
+  const filterCounts = {};
+  const visible = showSummary ? filterFeedWorks(tab.items, tab, false, 'search', true, filterCounts) : null;
   return `<div class="content">
     <div class="search-heading"><h1>${title}${tab.query ? ` · <span data-no-i18n>${escapeHtml(tab.query)}</span>` : ''}</h1>${favoriteTag ? `<button class="icon-button" data-action="content-more" data-context-tag="${escapeHtml(favoriteTag)}" aria-label="Tag actions" title="Tag actions" aria-haspopup="menu">${svg('more')}</button>` : ''}</div>
     ${renderFeedFilters(tab, { ratingAction: 'category', sourceAction: 'filter', order: 'catalog' })}
     ${renderErrors(tab.errors)}
-    ${!blockedQuery && (tab.items.length || Object.keys(tab.searchPageStats || {}).length) ? renderSearchSummary(tab) : ''}
-    ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : blockedQuery ? '<div class="empty">Запрос содержит тег, скрытый фильтрами содержимого. <button class="inline-retry" data-action="content-settings">Изменить фильтры</button></div>' : tab.loading && !tab.items.length ? skeletons(12) : !tab.items.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : renderGrid(tab.items, 'search')}
+    ${visible ? renderSearchSummary(tab, visible, filterCounts) : ''}
+    ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : blockedQuery ? '<div class="empty">Запрос содержит тег, скрытый фильтрами содержимого. <button class="inline-retry" data-action="content-settings">Изменить фильтры</button></div>' : tab.loading && !tab.items.length ? skeletons(12) : !tab.items.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : renderGrid(tab.items, 'search', undefined, false,
+      visible && tab.items.length ? curateFeedWorks(visible, tab, 'search') : undefined)}
     ${renderFeedTail(tab)}
   </div>`;
 }
 
-function renderSearchSummary(tab) {
+function renderSearchSummary(tab, visible, filterCounts) {
   const counts = CatalogLogic.searchResultCounts(tab.items, {});
-  let supported = filterHiddenFeedWorks(CatalogLogic.filterCatalogItems(tab.items));
-  if (tab.rating === 'explicit')
-    supported = DartViewerPreferences.filterItems(supported, selectedRating(tab),
-      CatalogLogic.matchesRating, CatalogLogic.groupingRevision(supported));
-  const grouped = CatalogLogic.groupWorks(supported);
-  const matchingMedia = CatalogLogic.filterSearchMedia(grouped, tab.searchMedia);
-  const hiddenMedia = grouped.length - matchingMedia.length;
-  let eligible = CatalogLogic.filterWorks(matchingMedia, contentPreferences);
-  if (contentPreferences.hideFollowedArtists) eligible = filterFollowedFeedWorks(eligible, tab);
+  const { hiddenMedia, eligible } = filterCounts;
   // Manual hiding and the effective Q/E selection are feed filters. Count only
   // the remaining eligible works as viewed/saved exclusions, including retained
   // cards in the shown count. Counting must not rank or reposition this feed.
-  counts.shown = filterFeedWorks(tab.items, tab, false, 'search', true)
-    .filter(item => !isExpiredFeedWork(tab, item)).length;
-  counts.hiddenContent = Math.max(0, counts.works - hiddenMedia - eligible.length);
+  counts.shown = visible.filter(item => !isExpiredFeedWork(tab, item)).length;
+  counts.hiddenContent = Math.max(0, counts.works - hiddenMedia - eligible);
   counts.hiddenKnown = contentPreferences.hideViewedAndSaved
-    ? Math.max(0, eligible.length - counts.shown) : 0;
+    ? Math.max(0, eligible - counts.shown) : 0;
   const received = Math.max(counts.records, Object.values(tab.searchPageStats || {})
     .reduce((total, stats) => total + (Number(stats.received) || 0), 0));
   const parts = [`Показано работ: ${counts.shown}`, `Загружено записей: ${received}`];
@@ -5461,8 +5523,10 @@ function tagPreviewCollections() {
 }
 
 function tagPreviewWasViewed(item) {
+  let library;
   return DartTagPreview.exclusionTokens(item, CatalogLogic)
-    .some(token => viewedTokens.has(token) || viewedPending.has(token));
+    .some(token => viewedTokens.has(token) || viewedPending.has(token) ||
+      (library ||= knownLibraryWorkTokens()).has(token));
 }
 
 async function scanTagPreviewViews(collections, visit, signal) {
@@ -6154,7 +6218,7 @@ function curateFeedWorks(works, tab, gridKey = '') {
   const newSignature = tab?.kind === 'follows' ? [...newKeys].sort().join('|') : '';
   const cached = tab?.curationViews?.get(key);
   const reusable = cached?.signature === signature;
-  if (reusable && cached.newSignature === newSignature && cached.base.length === works.length &&
+  if (reusable && cached.newSignature === newSignature && cached.base?.length === works.length &&
       works.every((item, index) => item === cached.base[index])) return cached.items;
   let ranked = CatalogLogic.rankCuratedWorks(works, contentPreferences.curation, curationContext());
   if (newKeys.size) {
@@ -6170,16 +6234,23 @@ function curateFeedWorks(works, tab, gridKey = '') {
   return items;
 }
 
-function filterFeedWorks(items, tab, alreadyGrouped = false, gridKey = '', keepOrder = false) {
+function filterFeedWorks(items, tab, alreadyGrouped = false, gridKey = '', keepOrder = false, counts) {
   let supported = CatalogLogic.filterCatalogItems(items);
   if (!['likes','bookmarks','recent'].includes(tab?.kind)) supported = filterHiddenFeedWorks(supported);
   if (tab?.rating === 'explicit' && ['home', 'search', 'recommendations', 'follows', 'profile'].includes(tab.kind))
     supported = DartViewerPreferences.filterItems(supported, selectedRating(tab),
       CatalogLogic.matchesRating, CatalogLogic.groupingRevision(supported));
-  let works = CatalogLogic.filterWorks(
-    alreadyGrouped ? supported : CatalogLogic.groupWorks(supported), contentPreferences);
-  if (tab?.searchMedia) works = CatalogLogic.filterSearchMedia(works, CatalogLogic.artworkFeedMedia(tab, gridKey));
+  const grouped = alreadyGrouped ? supported : CatalogLogic.groupWorks(supported);
+  // When counting, apply the media filter first to distinguish it from the
+  // content exclusions. These filters both preserve the existing order.
+  const matching = counts ? CatalogLogic.filterSearchMedia(grouped, CatalogLogic.artworkFeedMedia(tab, gridKey)) : grouped;
+  let works = CatalogLogic.filterWorks(matching, contentPreferences);
+  if (!counts && tab?.searchMedia) works = CatalogLogic.filterSearchMedia(works, CatalogLogic.artworkFeedMedia(tab, gridKey));
   if (contentPreferences.hideFollowedArtists) works = filterFollowedFeedWorks(works, tab, gridKey);
+  if (counts) {
+    counts.hiddenMedia = grouped.length - matching.length;
+    counts.eligible = works.length;
+  }
   const hideKnown = contentPreferences.hideViewedAndSaved && isHideableFeed(tab, gridKey);
   if (!hideKnown) return keepOrder ? works : curateFeedWorks(works, tab, gridKey);
   learnKnownWorkAliases(works);
@@ -6216,15 +6287,15 @@ function emptyFeedMessage(tab, gridKey = '') {
     : '<div class="empty">Работы на этой странице скрыты фильтрами содержимого. <button class="inline-retry" data-action="content-settings">Изменить фильтры</button></div>';
 }
 
-function renderGrid(items, key = '', newKeys = new Set(), alreadyGrouped = false) {
+function renderGrid(items, key = '', newKeys = new Set(), alreadyGrouped = false, preparedWorks) {
   const tab = currentTab();
   const mediaFiltered = tab?.searchMedia && CatalogLogic.artworkFeedMedia(tab, key);
   if (!items.length) tab?.artworkLists?.delete(key || tab.kind);
   if (!items.length && tab?.rating === 'explicit' && selectedRating(tab) === 'none' &&
       ['home', 'search', 'profile', 'recommendations', 'follows'].includes(tab.kind)) return emptyNsfwRatingsMessage();
   if (!items.length && !mediaFiltered) return '<div class="empty">Здесь пока нет изображений. Измените запрос или выберите другой источник.</div>';
-  let works = items.length
-    ? filterFeedWorks(items, tab, alreadyGrouped, key, tab?.kind === 'home' && alreadyGrouped) : items;
+  let works = preparedWorks ?? (items.length
+    ? filterFeedWorks(items, tab, alreadyGrouped, key, tab?.kind === 'home' && alreadyGrouped) : items);
   if (tab?.kind === 'profile' && key === 'profile') {
     works = CatalogLogic.stableFeedItems(tab.profileGridRating === selectedRating(tab)
       ? tab.profileGridItems : [], works);
@@ -8555,8 +8626,9 @@ function bootstrapApplication() {
   return Promise.allSettled([refreshBookmarks(), refreshLikes(), refreshFollows(), loadSettings(),
     loadContentPreferences(), loadClientState(), loadRecommendationTagPreferences(),
     loadViewedTokens(), artworkActionsController().load()]).then(() => {
-    void recordViewedWorks([...recent, ...likes, ...bookmarks]);
+    const savedHistory = [recent, likes, bookmarks];
     if (!restoreSession()) createTab('home', 'Главная');
+    requestAnimationFrame(() => { void backfillSavedViewHistory(savedHistory); });
   });
 }
 

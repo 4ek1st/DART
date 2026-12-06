@@ -4,7 +4,9 @@ const fs = require('node:fs'), vm = require('node:vm');
 const Logic = require('../wwwroot/catalog-logic.js');
 const app = fs.readFileSync(process.env.DART_ARTWORK_SOURCE_APP || require.resolve('../wwwroot/app.js'), 'utf8');
 const start = app.indexOf('function artworkSourceItems(');
-const source = app.slice(start, app.indexOf('\nfunction artworkRouteMedia(', start));
+const helpersStart = app.indexOf('function artworkSourceRaw(');
+const helpers = helpersStart < 0 ? '' : app.slice(helpersStart, app.indexOf('\nfunction artworkRouteSource(', helpersStart));
+const source = helpers + app.slice(start, app.indexOf('\nfunction artworkRouteMedia(', start));
 const work = (id, more = {}) => ({ key: `danbooru:${id}`, id: String(id), source: 'danbooru',
   title: `Neutral work ${id}`, rating: 'g', tags: ['forest', 'watercolor'],
   creatorTag: `fixture_artist_${id}`, images: [`https://example.test/${id}.jpg`], ...more });

@@ -20,11 +20,16 @@ function renderSearchFor(tab) {
     sourceKeyHint: () => '', escapeHtml: value => String(value),
     queryBlockedByFilters: () => false,
     filterHiddenFeedWorks: items => items,
-    filterFeedWorks: items => CatalogLogic.filterWorks(CatalogLogic.groupWorks(items), {}),
+    filterFeedWorks(items, tab, grouped, grid, keepOrder, counts) {
+      const works = CatalogLogic.groupWorks(items);
+      Object.assign(counts, { eligible: works.length, hiddenMedia: 0 });
+      return works;
+    },
+    curateFeedWorks: works => works,
     isExpiredFeedWork: () => false,
     renderErrors: () => '', renderFeedTail: () => '',
     hasResultError: () => false, skeletons: () => '<skeletons>',
-    renderGrid: items => { grids.push(items.map(item => item.source)); return '<grid>'; }
+    renderGrid: (items, key, newKeys, grouped, works) => { grids.push(works.map(item => item.source)); return '<grid>'; }
   };
   const render = vm.runInNewContext(source.slice(start, end) + '\nrenderSearch', context);
   return { html: render(tab), grids };

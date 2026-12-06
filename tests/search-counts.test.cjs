@@ -38,8 +38,10 @@ test('search summary includes records whose files the catalog API withheld', () 
     filterHiddenFeedWorks: items => items, filterFeedWorks: items => items, isExpiredFeedWork: () => false,
     names: { danbooru: 'Danbooru' }, escapeHtml: String
   });
-  const html = render({ items: [{ key: 'danbooru:1', source: 'danbooru' }],
-    searchPageStats: { 'danbooru:0': { source: 'danbooru', received: 2, unavailable: 1 } } });
+  const items = [{ key: 'danbooru:1', source: 'danbooru' }];
+  const html = render({ items,
+    searchPageStats: { 'danbooru:0': { source: 'danbooru', received: 2, unavailable: 1 } } },
+    items, { eligible: 1, hiddenMedia: 0 });
   assert.match(html, /Показано работ: 1/);
   assert.match(html, /Загружено записей: 2/);
   assert.match(html, /Доступно записей: 1/);

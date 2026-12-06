@@ -23,8 +23,12 @@ function fixture(items, preferences = {}, hidden = []) {
   vm.runInContext(block('function isHideableFeed(', '\nfunction visibleFeedCard(') +
     block('function isRetainedFeedWork(', '\nfunction expiredFeedSlot(') +
     block('function filterFeedWorks(', '\nfunction emptyFeedMessage(') +
-    block('function renderSearchSummary(', '\nfunction renderRecommendationTagChips('), context);
-  return { tab, context, controller, known, summary: () => context.renderSearchSummary(tab),
+    block('function renderSearch(tab)', '\nfunction renderRecommendationTagChips('), context);
+  return { tab, context, controller, known, summary: () => {
+    const counts = {};
+    const visible = context.filterFeedWorks(items, tab, false, 'search', true, counts);
+    return context.renderSearchSummary(tab, visible, counts);
+  },
     grid: () => context.filterFeedWorks(items, tab, false, 'search', true),
     curationReads: () => curationReads, historyReads: () => historyReads };
 }
@@ -38,6 +42,25 @@ test('Q-only summary counts the displayed rating without labelling the excluded 
     assert.match(html, /Скрыто фильтрами: 1/);
     assert.doesNotMatch(html, /Просмотренные и сохранённые/);
   }
+});
+
+test('search shares one eligibility pass between the summary and grid', () => {
+  const f = fixture([work(1), work(2, { images: ['https://cdn.donmai.us/clip.mp4'] }),
+    work(3, { images: ['https://cdn.donmai.us/hidden.mp4'] })], { hideViewedAndSaved: true });
+  f.tab.query = '';
+  f.tab.searchMedia = 'videos';
+  f.known.add('key:danbooru:3');
+  let gridWorks;
+  f.context.queryBlockedByFilters = () => false;
+  f.context.renderErrors = f.context.renderFeedTail = f.context.renderFeedFilters = () => '';
+  f.context.renderGrid = (items, key, newKeys, grouped, works) => { gridWorks = works; return ''; };
+  const html = f.context.renderSearch(f.tab);
+  assert.deepEqual(Array.from(gridWorks, item => item.key), ['danbooru:2']);
+  assert.match(html, /Показано работ: 1/);
+  assert.match(html, /Other media types: 1/);
+  assert.match(html, /Просмотренные и сохранённые: 1/);
+  assert.equal(f.historyReads(), 1);
+  assert.equal(f.curationReads(), 1);
 });
 
 test('manually hidden artwork is excluded from shown counts even when viewed hiding is off', () => {

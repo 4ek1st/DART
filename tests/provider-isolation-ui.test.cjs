@@ -6,6 +6,10 @@ const DartResourceCache = require('../wwwroot/resource-cache.js');
 const ArtworkNavigation = require('../wwwroot/artwork-navigation.js');
 const DartProviderPages = require('../wwwroot/provider-pages.js');
 const source = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8');
+const viewerPagination =
+  source.slice(source.indexOf('function artworkSourceSignature('), source.indexOf('\nfunction copyArtworkSource(')) +
+  source.slice(source.indexOf('function artworkFollowItems('), source.indexOf('\nfunction artworkRouteSource(')) +
+  source.slice(source.indexOf('async function loadArtworkSource('), source.indexOf('\nfunction createArtworkRoute('));
 const tick = async () => { for (let index = 0; index < 5; index++) await new Promise(setImmediate); };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const work = (provider, id = 1) => ({ key: `${provider}:${id}`, source: provider, id: String(id), rating: 'g',
@@ -261,11 +265,11 @@ for (const kind of ['search', 'recommendations', 'follows', 'profile', 'related'
       await slow.promise;
       tab.loading = false; tab.relatedLoading = false; tab.followLoadingMore = false;
     };
-    const context = vm.createContext({ Date, setTimeout, artworkRouteSource: value => value.source,
+    const context = vm.createContext({ CatalogLogic, Date, setTimeout, artworkRouteSource: value => value.source,
       artworkSourceItems: value => kind === 'related' ? value.source.related : value.source.items,
       loadSearch: load, loadRecommendations: load, loadMoreFollows: load, loadFollowFeed: load,
       loadProfile: load, loadRelated: load, copyArtworkSource: value => value });
-    vm.runInContext(source.slice(source.indexOf('async function loadArtworkSource('), source.indexOf('\nfunction createArtworkRoute(')), context);
+    vm.runInContext(viewerPagination, context);
     let done = false;
     const pending = context.loadArtworkSource(route).then(() => { done = true; });
     try {
@@ -312,10 +316,10 @@ test('a query-specific Following error does not put other artists from that prov
 test('fast viewer pagination does not introduce a polling-frame delay', async () => {
   const first = work('gelbooru', 1), tab = { kind: 'search', items: [first], started: true, hasMore: true, errors: {} };
   const timers = [];
-  const context = vm.createContext({ Date, setTimeout: resolve => { timers.push(resolve); return timers.length; }, clearTimeout() {},
+  const context = vm.createContext({ CatalogLogic, Date, setTimeout: resolve => { timers.push(resolve); return timers.length; }, clearTimeout() {},
     artworkRouteSource: route => route.source, artworkSourceItems: route => route.source.items,
     loadSearch: async () => {}, copyArtworkSource: value => value });
-  vm.runInContext(source.slice(source.indexOf('async function loadArtworkSource('), source.indexOf('\nfunction createArtworkRoute(')), context);
+  vm.runInContext(viewerPagination, context);
   let done = false;
   const pending = context.loadArtworkSource({ source: tab, list: 'search' }).then(() => { done = true; });
   try {
@@ -385,7 +389,7 @@ test('viewer crosses multiple Search page boundaries without closing while a pee
       return { items: [work(provider, 100 + page)], errors: {}, hasMoreSources: page < 4 ? [provider] : [] };
     } });
   vm.runInContext(source.slice(source.indexOf('async function loadSearch('), source.indexOf('\nfunction setSavedWorks(')) +
-    source.slice(source.indexOf('async function loadArtworkSource('), source.indexOf('\nfunction createArtworkRoute(')), context);
+    viewerPagination, context);
   route.engine = ArtworkNavigation.create({ items: [initial], read: () => tab.items,
     merge: CatalogLogic.mergeGroupedWorks, same: CatalogLogic.sameWork, more: () => tab.hasMore || tab.loading,
     load: () => context.loadArtworkSource(route) });
@@ -454,7 +458,7 @@ for (const surface of ['recommendations', 'follows', 'related'])
     context.artworkRouteSource = value => value.source;
     context.artworkSourceItems = value => surface === 'related' ? value.source.related : value.source.items;
     context.copyArtworkSource = value => value;
-    vm.runInContext(source.slice(source.indexOf('async function loadArtworkSource('), source.indexOf('\nfunction createArtworkRoute(')), context);
+    vm.runInContext(viewerPagination, context);
     const read = () => context.artworkSourceItems(route), displayed = [...read()];
     const engine = ArtworkNavigation.create({ items: displayed, current: displayed.at(-1), read,
       merge: CatalogLogic.mergeGroupedWorks, same: CatalogLogic.sameWork,
@@ -502,7 +506,7 @@ test('held-provider Search navigation crosses duplicate-only and hidden-only pag
       return { items: [item], errors: {}, hasMoreSources: [provider] };
     } });
   vm.runInContext(source.slice(source.indexOf('async function loadSearch('), source.indexOf('\nfunction setSavedWorks(')) +
-    source.slice(source.indexOf('async function loadArtworkSource('), source.indexOf('\nfunction createArtworkRoute(')), context);
+    viewerPagination, context);
   const engine = ArtworkNavigation.create({ items: [initial], read, merge: CatalogLogic.mergeGroupedWorks, same: CatalogLogic.sameWork,
     more: () => tab.hasMore || tab.loading, load: () => context.loadArtworkSource(route) });
   let moving;
