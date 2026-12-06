@@ -269,6 +269,22 @@ using (var state = JsonDocument.Parse((string)cleanState.Invoke(null, ["""
         session.GetProperty("tabs")[0].GetProperty("selectedSources").GetArrayLength() == 2,
         "Session cleanup must remove unsupported catalogs while preserving the active tab and scroll");
 }
+using (var state = JsonDocument.Parse((string)cleanState.Invoke(null, ["""
+    {"session":{"activeIndex":1,"tabs":[
+      {"kind":"search","searchMedia":"videos"},
+      {"kind":"search","searchMedia":"images"},
+      {"kind":"search","searchMedia":"unsupported"},
+      {"kind":"home","searchMedia":"videos"}]}}
+    """])!))
+{
+    var session = state.RootElement.GetProperty("session");
+    var tabs = session.GetProperty("tabs");
+    Expect(session.GetProperty("activeIndex").GetInt32() == 1 &&
+        tabs[0].GetProperty("searchMedia").GetString() == "videos" &&
+        tabs[1].GetProperty("searchMedia").GetString() == "images" &&
+        !tabs[2].TryGetProperty("searchMedia", out _) && !tabs[3].TryGetProperty("searchMedia", out _),
+        "Client state must restore only supported media filters on search tabs");
+}
 foreach (var source in new[] { "danbooru", "gelbooru", "rule34" })
     Expect((bool)CallCatalog("IsValidFollow", new FollowRequest {
         Source = source, ArtistId = "artist", Name = "Artist" })!, "Supported follow was rejected");

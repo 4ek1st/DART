@@ -5,6 +5,8 @@
   const ordinaryRatings = Object.freeze(['g', 'general', 's', 'sensitive', 'safe', 'sfw']);
 
   const attributionCache = new WeakMap(), sampleCache = new WeakMap(), contentCache = new WeakMap();
+  const mediaTypeCache = new WeakMap();
+  const mediaTypeFields = ['images', 'thumbnail'];
   const visualCreatorKey = Symbol('visualCreator');
   const identityCache = new WeakMap();
   const attributionFields = ['source', 'creatorTag', 'creatorName', 'artistId', 'artist',
@@ -75,6 +77,8 @@
         ? [...new Set(tab.selectedSources.filter(source => supportedSources.includes(source)))] : [];
       if (tab.selectedSources?.length && !sources.length && ['home', 'search'].includes(tab.kind)) return;
       const clean = Object.fromEntries(fields.filter(field => field in tab).map(field => [field, tab[field]]));
+      const searchMedia = normalizeSearchMedia(tab.searchMedia);
+      if (tab.kind === 'search' && searchMedia !== 'all') clean.searchMedia = searchMedia;
       if (tab.kind === 'favorites') {
         clean.favoriteType = ['tag', 'artwork'].includes(tab.favoriteType) ? tab.favoriteType : 'character';
         clean.favoriteOrigin = tab.favoriteOrigin === 'system' ? 'system' : 'mine';
@@ -353,6 +357,32 @@
       if (/\.ogv$/.test(path)) return 'video/ogg';
     } catch {}
     return '';
+  }
+
+  function normalizeSearchMedia(value) {
+    return value === 'images' || value === 'videos' ? value : 'all';
+  }
+
+  function workMediaType(item) {
+    return derived(mediaTypeCache, item, mediaTypeFields, () => {
+      const files = item?.images || [];
+      // The viewer already gives a video priority over the other media in a
+      // group. A poster alone does not establish the type of the original.
+      if (files.some(videoMimeType) || !files.length && videoMimeType(item?.thumbnail)) return 'videos';
+      return files.some(Boolean) ? 'images' : '';
+    });
+  }
+
+  function matchesSearchMedia(item, value) {
+    const media = normalizeSearchMedia(value);
+    return media === 'all' || workMediaType(item) === media;
+  }
+
+  function filterSearchMedia(items, value) {
+    const media = normalizeSearchMedia(value);
+    if (media === 'all') return items;
+    const matches = items.filter(item => workMediaType(item) === media);
+    return matches.length === items.length ? items : matches;
   }
 
   function mediaCacheKey(value) {
@@ -703,7 +733,8 @@
     return batch?.valid ? `${batch.sequence}:${batch.revision}` : '';
   }
   function registerGroupedWorks(items, result) {
-    const batch = { valid: true, revision: 0, sequence: ++groupingBatchSequence };
+    const batch = { valid: true, revision: 0, sequence: ++groupingBatchSequence,
+      inputRevision: groupingRevision(items) };
     if (Array.isArray(items)) { groupedCache.set(items, result); groupingBatches.set(items, batch); }
     groupingBatches.set(result, batch);
     for (const item of result) {
@@ -838,7 +869,7 @@
       invalidate(groupedOrigins.get(item), whole);
       groupingEvidenceCache.delete(item);
       identityCache.delete(item);
-      attributionCache.delete(item); sampleCache.delete(item); contentCache.delete(item);
+      attributionCache.delete(item); sampleCache.delete(item); contentCache.delete(item); mediaTypeCache.delete(item);
     }
   }
   function mergeVisualCandidates(samples, join) {
@@ -1187,9 +1218,42 @@
       // Inspect every canonical leaf: a preferred sparse mirror can represent
       // another catalog's fully tagged video or upload-batch evidence.
       ...creators.map(creator => `bucket:creator:${creator}`),
-      ...itemVisualSamples(item).map(sample => `bucket:${sample.owner}`)])];
+      ...(members[0] === item ? members : [item, ...members])
+        .flatMap(member => itemVisualSamples(member).map(sample => `bucket:${sample.owner}`))])];
     groupingEvidenceCache.set(item, evidence);
     return evidence;
+  }
+
+  function reuseIndependentGrouping(items, changed, adding) {
+    const grouped = groupedCache.get(items), batch = groupingBatches.get(items);
+    // Reuse only an exact grouping of the previous collection. Learned
+    // metadata or adoption of a row by another batch needs a fresh result.
+    if (!grouped || !batch?.valid || batch !== groupingBatches.get(grouped) ||
+        batch.inputRevision !== groupingRevision(items) || changed.groupMembers?.length ||
+        memberKeysOf(changed).length !== 1) return null;
+
+    const evidence = new Set(groupingEvidence(changed));
+    const couldMatchVisually = [...evidence].some(token => token.startsWith('bucket:'));
+    const result = [];
+    let removed = false;
+    for (const row of grouped) {
+      if (groupedOrigins.get(row) !== batch) return null;
+      if (!adding && row.key === changed.key) {
+        if (removed || memberKeysOf(row).length !== 1) return null;
+        removed = true;
+        continue;
+      }
+      const tokens = groupingEvidenceCache.get(row);
+      // Only a disjoint work can leave all other components exactly as they
+      // were. A legacy union can lack the member evidence for weak matches.
+      if (!tokens || (couldMatchVisually && (row.groupingVersion !== groupingVersion || row.groupMembers?.length > 100)) ||
+          tokens.some(token => evidence.has(token))) return null;
+      result.push(row);
+    }
+    if (!adding) return removed ? result : null;
+    const [row] = groupWorks([changed]);
+    groupingEvidence(row);
+    return [row, ...result];
   }
 
   // The worker computes this through the same owner as incremental grouping.
@@ -2631,14 +2695,16 @@
   const api = { normalizeSearch, favoriteTagFromQuery, completeTag, advanceSearchSources,
     rememberSearchPageStats, searchResultCounts,
     workHistoryTokens, hideViewedWorks, sameWork,
-    removeNavigationEntry, groupWorks, cacheGroupedWorks, mergeGroupedWorks, groupingRevision, groupingEvidenceVersion, groupingEvidenceSnapshot, restoreGroupingEvidence, invalidateGrouping, refineGrouping,
+    removeNavigationEntry, groupWorks, cacheGroupedWorks, mergeGroupedWorks, reuseIndependentGrouping,
+    groupingRevision, groupingEvidenceVersion, groupingEvidenceSnapshot, restoreGroupingEvidence, invalidateGrouping, refineGrouping,
     needsGroupRepair, repairLegacyGroup, replaceRepairedGroups,
     workAttribution, creatorProfileRef, participantRole, participantRoleLabel, workParticipants,
     artworkTags, artworkTagKind, artworkTagText,
     normalizeExcludedTags, hiddenAuthorKey, isAuthorHidden, isWorkHidden, filterWorks,
     sourceProvenance, workSources, mergeWorkMetadata, mergeDetailPages, artworkMedia, videoMimeType, previewMedia,
     mediaCacheKey, signedMediaExpired, renewWorkMedia, hydrateWorkMedia, needsVisualFingerprint, perceptualImageHash,
-    supportedSources, filterCatalogItems, catalogSort, cleanClientState, navigationSection,
+    supportedSources, filterCatalogItems, catalogSort, normalizeSearchMedia, matchesSearchMedia, filterSearchMedia,
+    cleanClientState, navigationSection,
     pickRelatedAnchor, relatedQueries, rankRelated, recommendationTags, recommendationTagGroups,
     isBroadRecommendationTag, orderRecommendationOtherTags,
     recommendationQueryGroups, recommendationInputVersion, recommendationCombinations, rankRecommendations, mergeRecommendations,

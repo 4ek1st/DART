@@ -50,6 +50,8 @@ internal static class CatalogState
             var clean = new JsonObject();
             foreach (var field in fields)
                 if (tab.ContainsKey(field)) clean[field] = tab[field]?.DeepClone();
+            var searchMedia = Text(tab, "searchMedia");
+            if (kind == "search" && searchMedia is ("images" or "videos")) clean["searchMedia"] = searchMedia;
             if (kind == "favorites")
             {
                 clean["favoriteType"] = Text(tab, "favoriteType") is "tag" or "artwork" ? Text(tab, "favoriteType") : "character";

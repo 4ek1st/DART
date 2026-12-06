@@ -9,6 +9,7 @@ Use the repository owner's configured Git identity. Add assistant or vendor co-a
 - This repository is the canonical desktop source. Android is a separate project.
 - Do not copy a publish folder, EXE, DLL, JavaScript or CSS over an installed application.
 - Build and stage desktop releases only with `scripts/Publish-Release.ps1`. It checks the registered source directory, release base, tests and source drift, then signs one complete EXE.
+- By default, ship verified DART desktop changes as a signed GitHub release. Check update discovery and download from an isolated copy of the previous version before calling the release complete.
 - Do not delete or rewrite `.dart-release-base.json`, installed `release-head.json`, `active-release.bin`, `update-system.json` or the release signing key to get past a rejected release. A rejection requires reconciling with the current canonical source/history.
 - After the one-time launcher migration, install through DART's update button or the guarded launcher activation command. Release directories are immutable.
 - Never sign from an old copy or publish an unreviewed concurrent snapshot. Commit and verify all intended current changes before publishing.

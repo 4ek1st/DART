@@ -160,6 +160,7 @@ let sankakuLoginError = '';
 const sourceKeyHint = source =>
   source === 'gelbooru' && !settings.hasApiKey ||
     source === 'rule34' && !settings.hasRule34ApiKey ? ' · нужен ключ' : '';
+const searchMediaLookahead = 4;
 let recent = [];
 let viewedTokens = new Set();
 const viewedPending = new Set();
@@ -587,6 +588,7 @@ function captureClientState() {
     searchQuery: tab.kind === 'detail' ? tab.searchQuery || '' : undefined,
     selectedSources: tab.selectedSources, rating: tab.rating || 'general',
     sort: CatalogLogic.catalogSort(tab), feed: tab.feed || 'illustrations',
+    searchMedia: tab.kind === 'search' && tab.searchMedia ? CatalogLogic.normalizeSearchMedia(tab.searchMedia) : undefined,
     item: tab.kind === 'detail' ? tab.item : undefined,
     profileRef: tab.kind === 'profile' ? tab.profileRef : undefined,
     settingsSection: tab.kind === 'settings' ? tab.settingsSection || 'content' : undefined,
@@ -727,6 +729,7 @@ function restoreSession() {
       selectedSources,
       rating: ['general', 'explicit', 'all'].includes(saved.rating) ? saved.rating : 'general',
       sort: CatalogLogic.catalogSort(saved),
+      ...(saved.kind === 'search' && saved.searchMedia ? { searchMedia: saved.searchMedia } : {}),
       feed: 'illustrations',
       item: saved.item?.key ? rememberItem(saved.item) : saved.item,
       profileRef: saved.profileRef,
@@ -766,7 +769,8 @@ function matchingTab(kind, extra) {
     if (['home', 'bookmarks', 'likes', 'follows', 'recommendations', 'favorites', 'recent', 'settings'].includes(kind)) return true;
     if (kind === 'search') return (tab.query || '') === (extra.query || '') &&
       tab.rating === (extra.rating || 'general') && tab.sort === CatalogLogic.catalogSort(extra) &&
-      tab.feed === (extra.feed || 'illustrations') && sameSources(tab);
+      tab.feed === (extra.feed || 'illustrations') && sameSources(tab) &&
+      CatalogLogic.normalizeSearchMedia(tab.searchMedia) === CatalogLogic.normalizeSearchMedia(extra.searchMedia);
     if (kind === 'profile') return tab.profileRef?.source === extra.profileRef?.source &&
       tab.profileRef?.artist === extra.profileRef?.artist &&
       tab.rating === (extra.rating || 'general');
@@ -1216,6 +1220,8 @@ async function loadSearch(tab, append = false, retryFailed = false, retrySources
     delete tab.expiredFeedWorks;
     delete tab.expiredFeedTokens;
     tab.searchPageStats = {};
+    delete tab.searchMediaEmptyPages;
+    tab.artworkLists?.delete('search');
     tab.sourcePages = Object.fromEntries(tab.selectedSources.map(source => [source, 0]));
     tab.pausedSources = {};
     tab.rule34RetryAt = 0;
@@ -1237,9 +1243,15 @@ async function loadSearch(tab, append = false, retryFailed = false, retrySources
     [source, tab.sourcePages[source]]));
   if (activeId === tab.id) render();
   const query = tab.query || '';
+  const searchMedia = tab.searchMedia;
+  let matchedMedia = false, progressedMedia = false;
   let published = append;
   const receive = (response, batch) => {
     if (!alive() || version !== tab.requestVersion || controller.signal.aborted) return;
+    if (searchMedia) {
+      progressedMedia ||= batch.some(source => response.hasMoreSources?.includes(source) && !response.errors?.[source]);
+      matchedMedia ||= (response.items || []).some(item => CatalogLogic.matchesSearchMedia(item, searchMedia));
+    }
     const merged = published ? [...tab.items, ...(response.items || [])] : response.items || [];
     published = true;
     tab.items = [...new Map(merged.map(item => [item.key, item])).values()];
@@ -1298,6 +1310,8 @@ async function loadSearch(tab, append = false, retryFailed = false, retrySources
   } finally {
     if (version === tab.requestVersion) {
       tab.loading = pages.pending.size > 0;
+      if (searchMedia && searchMedia === tab.searchMedia && (matchedMedia || progressedMedia))
+        tab.searchMediaEmptyPages = matchedMedia ? 0 : (tab.searchMediaEmptyPages || 0) + 1;
       if (activeId === tab.id) render();
       if (typeof scheduleRule34Recovery === 'function') scheduleRule34Recovery(tab);
     }
@@ -3478,7 +3492,8 @@ function artworkSourceSignature(source) {
   return JSON.stringify([source.kind, source.query, source.rating, source.sort,
     source.selectedSources, source.profileRef, source.favoriteType, source.favoriteOrigin,
     source.kind === 'follows' ? source.followOrder || 'date' : undefined,
-    source.kind === 'follows' && source.followOrder === 'random' ? source.followRandomSeed : undefined]);
+    source.kind === 'follows' && source.followOrder === 'random' ? source.followRandomSeed : undefined,
+    source.kind === 'search' && source.searchMedia ? CatalogLogic.normalizeSearchMedia(source.searchMedia) : undefined]);
 }
 
 function copyArtworkSource(source) {
@@ -3761,6 +3776,7 @@ function createArtworkRoute(from, item, origin = null) {
   const raw = list === 'related' ? source.related || [] : source.kind === 'recent' ? recent :
     source.kind === 'follows' ? artworkFollowItems(source) : source.items || [];
   const route = { source, signature: artworkSourceSignature(source),
+    searchMedia: source.kind === 'search' ? source.searchMedia : undefined,
     returnOrigin: { source: returnSource, signature: artworkSourceSignature(returnSource),
       generation: returnSource.artworkGeneration || 0, detailKey: returnSource.kind === 'detail' ? returnSource.item?.key : '',
       preferences: contentPreferences, gridKey: returnGrid, groupId: pack?.groupId || '' },
@@ -3785,6 +3801,7 @@ function createArtworkRoute(from, item, origin = null) {
   // Retained cards belong to this feed visit even after Space creates a new
   // viewer route. Only their actual keys keep a slot when history/follows change.
   route.isAllowed = entry => !artworkActionsController().isHidden(entry) && !CatalogLogic.isWorkHidden(entry, contentPreferences) &&
+    (route.searchMedia == null || CatalogLogic.matchesSearchMedia(entry, route.searchMedia)) &&
     (route.source.rating !== 'explicit' || !['home', 'search', 'profile', 'recommendations', 'follows', 'favorites'].includes(route.source.kind) ||
      CatalogLogic.matchesRating(entry, selectedRating(route.source))) &&
     (!contentPreferences.hideFollowedArtists || !isFollowedArtistHidden(entry, route.source, route.list) ||
@@ -4078,13 +4095,14 @@ function quickPreviewShortcutAllowed(event, focused) {
 function quickPreviewArtworkAt(target, tab, index) {
   const opener = target?.closest?.('button.card-art[data-action="open"]');
   const cardImage = opener?.querySelector?.('img[data-image-url]');
+  const cardVideo = opener?.dataset?.videoPreview;
   const cardItem = opener && index.get(opener.dataset.key);
-  if (cardImage && cardItem) {
+  if ((cardImage || cardVideo) && cardItem) {
     const grid = opener.closest?.('[data-grid-key]')?.dataset.gridKey ||
       (opener.closest?.('.author-strip') ? 'creator' : tab?.kind);
     const displayed = tab?.artworkLists?.get(grid)?.find(item => CatalogLogic.sameWork(item, cardItem)) || cardItem;
-    const url = opener.dataset.videoPreview || CatalogLogic.previewMedia(displayed) || cardImage.dataset.imageUrl;
-    return url ? { item: cardItem, image: cardImage, url } : null;
+    const url = cardVideo || CatalogLogic.previewMedia(displayed) || cardImage?.dataset.imageUrl;
+    return url ? { item: cardItem, image: cardImage || opener, url } : null;
   }
   if (tab?.kind !== 'detail') return null;
   if (target?.matches?.('video[data-video-url]'))
@@ -4643,14 +4661,19 @@ async function toggleSavedWork(item, collection, likeOnly = false) {
           current = CatalogLogic.mergeWorkMetadata(current, canonical);
         current = { ...current, memberKeys: [...new Set([item.key, ...keys, ...(current.memberKeys || [])])] };
         const confirmedKeys = response.saved ? new Set(current.memberKeys) : keys;
-        const remaining = previous.filter(entry =>
-          ![entry.key, ...(entry.memberKeys || [])].some(key => confirmedKeys.has(key)));
+        const removed = [];
+        const remaining = previous.filter(entry => {
+          if (![entry.key, ...(entry.memberKeys || [])].some(key => confirmedKeys.has(key))) return true;
+          removed.push(entry);
+          return false;
+        });
         const next = response.saved ? [current, ...remaining] : remaining;
-        let grouped = null;
+        const independent = response.saved ? !removed.length && current : removed.length === 1 && removed[0];
+        let grouped = independent ? CatalogLogic.reuseIndependentGrouping?.(previous, independent, response.saved) : null;
         // Continuous enrichment must not starve an acknowledged save. After
         // three superseded analyses, publish a fresh delta synchronously without
         // seeding a stale cache; the ordinary shared grouping path remains valid.
-        if (attempt < 3 && next.length && typeof DartCatalogJobs !== 'undefined') {
+        if (!grouped && attempt < 3 && next.length && typeof DartCatalogJobs !== 'undefined') {
           try { grouped = await DartCatalogJobs.run('groupWorks', [next], () => null,
             { cacheKey: collection, previousInput: previous }); }
           catch { /* Keep ordinary mutations available on hosts without the optional worker. */ }
@@ -4676,7 +4699,6 @@ async function toggleSavedWork(item, collection, likeOnly = false) {
         if (clickedVisibleFeedCard) retainFeedWork(sourceTab, item, clickedVisibleFeedHeight);
         void recordViewedWorks([item]);
       }
-      syncSavedWorkButtons();
       // A native acknowledgement is valid only for the snapshot this window
       // already knows. Other-window changes and older servers still reconcile.
       const state = refreshSavedWorks.states?.[collection];
@@ -4684,8 +4706,10 @@ async function toggleSavedWork(item, collection, likeOnly = false) {
       if (response.previousRevision && response.revision)
         for (const known of Object.values(refreshSavedWorks.states || {}))
           if (known.serverRevision === response.previousRevision) known.serverRevision = response.revision;
-      if (!matchesSnapshot) await refreshSavedWorks(collection, true);
-      syncSavedWorkButtons();
+      if (!matchesSnapshot) {
+        syncSavedWorkButtons();
+        await refreshSavedWorks(collection, true);
+      }
     } finally {
       release();
       if (publications[collection] === publication) delete publications[collection];
@@ -5083,16 +5107,32 @@ function renderHome(tab) {
 function renderSearch(tab) {
   const blockedQuery = queryBlockedByFilters(tab.query);
   const favoriteTag = CatalogLogic.favoriteTagFromQuery(tab.query);
-  const isFavorite = favoriteTag && favoriteTags.includes(favoriteTag);
-  const title = tab.rating === 'explicit' ? 'NSFW иллюстрации' :
-    tab.rating === 'all' ? 'Все изображения' : 'Иллюстрации';
+  const title = tab.rating === 'explicit' ? 'NSFW иллюстрации' : 'Иллюстрации';
+  const media = CatalogLogic.normalizeSearchMedia(tab.searchMedia);
+  const sort = CatalogLogic.catalogSort(tab);
+  const group = (id, label, buttons) => `<div class="catalog-filter catalog-filter-${id}" data-render-key="search-${id}">
+    <span class="catalog-filter-label" id="search-${id}-label">${label}</span>
+    <div class="control-group" role="group" aria-labelledby="search-${id}-label">${buttons}</div>
+  </div>`;
   return `<div class="content">
     <div class="search-heading"><h1>${title}${tab.query ? ` · <span data-no-i18n>${escapeHtml(tab.query)}</span>` : ''}</h1>${favoriteTag ? `<button class="icon-button" data-action="content-more" data-context-tag="${escapeHtml(favoriteTag)}" aria-label="Tag actions" title="Tag actions" aria-haspopup="menu">${svg('more')}</button>` : ''}</div>
-    <p class="section-sub">Ищите по тегам, выбирайте источники и рейтинг.</p>
-    <div class="search-tools">
-      <div class="source-filters control-group">${[['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'Все изображения']].map(([rating, label]) => `<button class="filter-button ${rating === tab.rating ? 'active' : ''} ${rating === 'explicit' ? 'adult-filter' : ''}" data-action="category" data-category="${rating}">${label}</button>`).join('')}</div>
-       ${`<div class="source-filters control-group">${Object.entries(names).map(([source, name]) => `<button class="filter-button ${tab.selectedSources.includes(source) ? 'active' : ''}" data-action="filter" data-source="${source}" aria-pressed="${tab.selectedSources.includes(source)}">${name}${sourceKeyHint(source)}</button>`).join('')}</div>`}
-      ${`<div class="sort-row"><div class="control-group"><button class="sort-button ${tab.sort === 'recent' ? 'active' : ''}" data-action="sort" data-sort="recent">Новые</button><button class="sort-button ${tab.sort === 'popular' ? 'active' : ''}" data-action="sort" data-sort="popular">Популярные</button></div><span>${tab.sort === 'popular' ? 'Danbooru, Gelbooru и Rule34 — по оценкам за всё время. Sankaku — официальный порядок популярности сайта.' : 'Последние публикации всех выбранных источников.'}</span></div>`}
+    <div class="search-tools catalog-search-tools" role="group" aria-label="Search filters" data-render-key="search-filters">
+      ${group('rating', 'Rating', [['general', 'Обычные'], ['explicit', 'NSFW'], ['all', 'All ratings']]
+        .map(([rating, label]) => `<button type="button" class="filter-button ${rating === tab.rating ? 'active' : ''} ${rating === 'explicit' ? 'adult-filter' : ''}" data-action="category" data-category="${rating}" aria-pressed="${rating === tab.rating}">${label}</button>`).join(''))}
+      ${group('media', 'Media type', [['all', 'All'], ['images', 'Images'], ['videos', 'Video']]
+        .map(([value, label]) => `<button type="button" class="filter-button ${value === media ? 'active' : ''}" data-action="search-media" data-media="${value}" aria-pressed="${value === media}">${label}</button>`).join(''))}
+      ${group('sources', 'Sources', Object.entries(names).map(([source, name]) => {
+        const selected = tab.selectedSources.includes(source);
+        const last = selected && tab.selectedSources.length === 1;
+        const hint = sourceKeyHint(source);
+        const label = name + hint;
+        const tip = last ? 'Keep at least one source selected' : label;
+        return `<button type="button" class="filter-button ${selected ? 'active' : ''}" data-action="filter" data-source="${source}" aria-pressed="${selected}" aria-label="${escapeHtml(label)}" title="${escapeHtml(tip)}"${last ? ' aria-disabled="true"' : ''}>${name}${hint ? '<span aria-hidden="true" class="catalog-source-key-hint">!</span>' : ''}</button>`;
+      }).join(''))}
+      ${group('sort', 'Sort by', [
+        ['recent', 'Новые', 'Последние публикации всех выбранных источников.'],
+        ['popular', 'Популярные', 'Danbooru, Gelbooru и Rule34 — по оценкам за всё время. Sankaku — официальный порядок популярности сайта.']
+      ].map(([value, label, tip]) => `<button type="button" class="sort-button ${value === sort ? 'active' : ''}" data-action="sort" data-sort="${value}" aria-pressed="${value === sort}" title="${escapeHtml(tip)}">${label}</button>`).join(''))}
     </div>
     ${renderErrors(tab.errors)}
     ${!blockedQuery && (tab.items.length || Object.keys(tab.searchPageStats || {}).length) ? renderSearchSummary(tab) : ''}
@@ -5107,14 +5147,17 @@ function renderSearchSummary(tab) {
   if (tab.rating === 'explicit')
     supported = DartViewerPreferences.filterItems(supported, selectedRating(tab),
       CatalogLogic.matchesRating, CatalogLogic.groupingRevision(supported));
-  let eligible = CatalogLogic.filterWorks(CatalogLogic.groupWorks(supported), contentPreferences);
+  const grouped = CatalogLogic.groupWorks(supported);
+  const matchingMedia = CatalogLogic.filterSearchMedia(grouped, tab.searchMedia);
+  const hiddenMedia = grouped.length - matchingMedia.length;
+  let eligible = CatalogLogic.filterWorks(matchingMedia, contentPreferences);
   if (contentPreferences.hideFollowedArtists) eligible = filterFollowedFeedWorks(eligible, tab);
   // Manual hiding and the effective Q/E selection are feed filters. Count only
   // the remaining eligible works as viewed/saved exclusions, including retained
   // cards in the shown count. Counting must not rank or reposition this feed.
   counts.shown = filterFeedWorks(tab.items, tab, false, 'search', true)
     .filter(item => !isExpiredFeedWork(tab, item)).length;
-  counts.hiddenContent = Math.max(0, counts.works - eligible.length);
+  counts.hiddenContent = Math.max(0, counts.works - hiddenMedia - eligible.length);
   counts.hiddenKnown = contentPreferences.hideViewedAndSaved
     ? Math.max(0, eligible.length - counts.shown) : 0;
   const received = Math.max(counts.records, Object.values(tab.searchPageStats || {})
@@ -5122,6 +5165,7 @@ function renderSearchSummary(tab) {
   const parts = [`Показано работ: ${counts.shown}`, `Загружено записей: ${received}`];
   if (received !== counts.records) parts.push(`Доступно записей: ${counts.records}`);
   if (counts.grouped) parts.push(`Объединено: ${counts.grouped}`);
+  if (hiddenMedia) parts.push(`Other media types: ${hiddenMedia}`);
   if (counts.hiddenContent) parts.push(`Скрыто фильтрами: ${counts.hiddenContent}`);
   if (counts.hiddenKnown) parts.push(`Просмотренные и сохранённые: ${counts.hiddenKnown}`);
   const sourceCounts = {};
@@ -5663,6 +5707,10 @@ function renderFeedTail(tab, profile = false) {
   if (tab.loadError) return `<div class="feed-status">Не удалось продолжить загрузку. <button data-action="${profile ? 'profile-more-retry' : 'more-retry'}">Повторить</button></div>`;
   const retry = !profile && Object.keys(tab.pausedSources || {}).length
     ? '<div class="feed-status">Часть источников временно недоступна. <button data-action="retry-search">Повторить источники</button></div>' : '';
+  // Rare media types can leave many consecutive pages empty. Keep the same
+  // cursors, but let the user resume before automatically scanning again.
+  if (tab.hasMore && tab.kind === 'search' && tab.searchMedia && tab.searchMediaEmptyPages >= searchMediaLookahead)
+    return retry + '<div class="feed-status"><button type="button" data-action="search-media-more">Искать дальше</button></div>';
   if (tab.hasMore) return retry + `<div class="feed-sentinel" data-auto-load="${profile ? 'profile' : 'search'}" data-tab-id="${tab.id}" aria-hidden="true"></div>`;
   return retry || (tab.items.length ? '<div class="feed-status">Все доступные результаты загружены</div>' : '');
 }
@@ -5950,6 +5998,8 @@ function filterFeedWorks(items, tab, alreadyGrouped = false, gridKey = '', keepO
       CatalogLogic.matchesRating, CatalogLogic.groupingRevision(supported));
   let works = CatalogLogic.filterWorks(
     alreadyGrouped ? supported : CatalogLogic.groupWorks(supported), contentPreferences);
+  if (tab?.kind === 'search' && tab.searchMedia)
+    works = CatalogLogic.filterSearchMedia(works, tab.searchMedia);
   if (contentPreferences.hideFollowedArtists) works = filterFollowedFeedWorks(works, tab, gridKey);
   const hideKnown = contentPreferences.hideViewedAndSaved && isHideableFeed(tab, gridKey);
   if (!hideKnown) return keepOrder ? works : curateFeedWorks(works, tab, gridKey);
@@ -5989,19 +6039,32 @@ function emptyFeedMessage(tab, gridKey = '') {
 
 function renderGrid(items, key = '', newKeys = new Set(), alreadyGrouped = false) {
   const tab = currentTab();
+  const mediaFiltered = tab?.kind === 'search' && key === 'search' && tab.searchMedia;
   if (!items.length && tab?.rating === 'explicit' && selectedRating(tab) === 'none' &&
       ['home', 'search', 'profile', 'recommendations', 'follows'].includes(tab.kind)) return emptyNsfwRatingsMessage();
-  if (!items.length) return '<div class="empty">Здесь пока нет изображений. Измените запрос или выберите другой источник.</div>';
-  let works = filterFeedWorks(items, tab, alreadyGrouped, key, tab?.kind === 'home' && alreadyGrouped);
+  if (!items.length && !mediaFiltered) return '<div class="empty">Здесь пока нет изображений. Измените запрос или выберите другой источник.</div>';
+  let works = items.length
+    ? filterFeedWorks(items, tab, alreadyGrouped, key, tab?.kind === 'home' && alreadyGrouped) : items;
   if (tab?.kind === 'profile' && key === 'profile') {
     works = CatalogLogic.stableFeedItems(tab.profileGridRating === tab.rating
       ? tab.profileGridItems : [], works);
     tab.profileGridItems = works;
     tab.profileGridRating = tab.rating;
   }
-  if (!works.length) return emptyFeedMessage(tab, key);
+  if (!works.length) {
+    if (!mediaFiltered) return emptyFeedMessage(tab, key);
+    tab.artworkLists?.delete(key);
+    const loading = tab.loading || tab.hasMore && !tab.loadError && !(tab.searchMediaEmptyPages >= searchMediaLookahead);
+    const message = loading ? 'Looking for matching works…' : tab.hasMore
+      ? 'No matches on the loaded pages.' : 'No results for this media type.';
+    return `<div class="empty" role="status">${message}</div>`;
+  }
   if (tab) { tab.artworkLists ||= new Map(); tab.artworkLists.set(key || tab.kind, works); }
-  return renderVirtualGrid(works, key, item => renderFeedCard(item, tab, newKeys, key));
+  // Keep the search window virtualized when a large result set becomes sparse
+  // under the media filter. Mounting every matching video can cost more than
+  // showing the same viewport in All mode.
+  return renderVirtualGrid(works, key, item => renderFeedCard(item, tab, newKeys, key),
+    mediaFiltered ? { threshold: 100 } : undefined);
 }
 
 // Artwork and Favorite entity grids share one measured window and scroll
@@ -7557,7 +7620,7 @@ function currentSearchOptions() {
   if (tab?.kind === 'favorites' && tab.favoriteType !== 'artwork') return { rating: 'all' };
   return tab?.kind === 'search'
     ? { rating: tab.rating, selectedSources: [...tab.selectedSources],
-        sort: tab.sort, feed: tab.feed }
+        sort: tab.sort, feed: tab.feed, ...(tab.searchMedia ? { searchMedia: tab.searchMedia } : {}) }
     : { rating: tab?.rating === 'explicit' ? 'explicit' : 'all' };
 }
 
@@ -8131,6 +8194,10 @@ main.addEventListener('click', event => {
     selectedSources: tab?.selectedSources || [...defaultSources],
     sort: tab?.sort || 'recent', feed: tab?.feed || 'illustrations' });
   else if (action === 'more-retry' && tab && !tab.loading) { tab.loadError = false; loadSearch(tab, true); }
+  else if (action === 'search-media-more' && tab?.kind === 'search' && !tab.loading && tab.hasMore) {
+    tab.searchMediaEmptyPages = 0;
+    loadSearch(tab, true);
+  }
   else if (action === 'retry-search' && tab && !tab.loading) {
     if (tab.kind === 'recommendations') loadRecommendations(tab);
     else if (Object.keys(tab.pausedSources || {}).length) loadSearch(tab, true, true);
@@ -8219,6 +8286,21 @@ main.addEventListener('click', event => {
     if (tab.feed === 'illustrations') tab.rating = category;
     saveSession();
     loadSearch(tab);
+  }
+  else if (action === 'search-media' && tab?.kind === 'search') {
+    if (!['all', 'images', 'videos'].includes(control.dataset.media)) return;
+    const media = CatalogLogic.normalizeSearchMedia(control.dataset.media);
+    if (media === CatalogLogic.normalizeSearchMedia(tab.searchMedia)) return;
+    tab.searchMedia = media === 'all' ? undefined : media;
+    tab.searchMediaEmptyPages = 0;
+    tab.artworkGeneration = (tab.artworkGeneration || 0) + 1;
+    tab.artworkLists?.delete('search');
+    const grid = tab.virtualState?.search;
+    if (grid) tab.virtualState.search = { cols: grid.cols, pitch: grid.pitch, startRow: 0, endRow: 0 };
+    delete tab.resumePrefetchAt;
+    tab.scrollTop = main.scrollTop = 0;
+    saveSession();
+    render();
   }
   else if (action === 'sort' && tab && tab.sort !== control.dataset.sort) {
     if (!['recent', 'popular'].includes(control.dataset.sort)) return;

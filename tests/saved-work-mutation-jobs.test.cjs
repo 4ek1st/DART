@@ -62,6 +62,30 @@ test('a saved acknowledgement keeps optimistic hearts usable while exact groupin
   assert.equal(f.context.refreshSavedWorks.states.likes.serverRevision, 'v1');
 });
 
+test('a warm isolated like and unlike reuse the other grouped rows without waiting for the worker', async () => {
+  const f = fixture(), library = Array.from({ length: 360 }, (_, index) => work(index + 1));
+  const original = Logic.groupWorks(library);
+  Logic.groupingEvidenceSnapshot(original);
+  const added = work(500), button = f.control(added);
+  f.context.setSavedWorks('likes', library);
+
+  for (const [index, saved] of [true, false].entries()) {
+    const pending = f.context.toggleSavedWork(added, 'likes');
+    f.writes[index].resolve({ saved, previousRevision: `v${index}`, revision: `v${index + 1}` });
+    await tick();
+    // Let the old complete grouping path finish so it fails at the cost assertion.
+    if (f.tasks[index]) f.finish(index);
+    await pending;
+    assert.equal(f.tasks.length, 0, 'an isolated mutation must not send the warm library through the worker again');
+    assert.equal(button.disabled, false);
+    assert.equal(button.attributes['aria-pressed'], String(saved));
+    const grouped = Logic.groupWorks(f.context.likes);
+    assert.equal(grouped.length, library.length + Number(saved));
+    assert.equal(grouped[0].key, saved ? added.key : library[0].key);
+    original.forEach((previous, position) => assert.equal(grouped[position + Number(saved)], previous));
+  }
+});
+
 test('concurrent independent likes serialize confirmed publication without losing either mutation or regrouping quadratically', async () => {
   const f = fixture(), first = work(10), second = work(11);
   f.control(first); f.control(second); f.context.setSavedWorks('likes', [work(1)]); f.commits.length = 0;
@@ -171,13 +195,34 @@ test('removing a bridge uses exact grouping so remaining artwork groups can spli
   const left = variant(1, '0000000000000000'), bridge = variant(3, '0000000000000fff'),
     right = variant(2, '0000000000ffffff');
   const old = [left, bridge, right];
-  assert.equal(Logic.groupWorks(old).length, 1); assert.equal(Logic.groupWorks([left, right]).length, 2);
+  const grouped = Logic.groupWorks(old);
+  assert.equal(grouped.length, 1); assert.equal(Logic.groupWorks([left, right]).length, 2);
+  Logic.groupingEvidenceSnapshot(grouped);
   f.context.setSavedWorks('likes', old); f.control(bridge);
   const pending = f.context.toggleSavedWork(bridge, 'likes');
   f.writes[0].resolve({ saved: false }); await tick();
   assert.equal(f.tasks.length, 1); f.finish(0); await pending;
   assert.deepEqual(Array.from(f.context.likes, item => item.key), [left.key, right.key]);
   assert.deepEqual(plain(Logic.groupWorks(f.context.likes)), plain(Logic.groupWorks(structuredClone([left, right]))));
+});
+
+test('a warm saved collection regroups when a new like can join an existing upload batch', async () => {
+  const f = fixture();
+  const metadata = { creatorTag: 'fixture_artist', uploaderId: '23', published: '2026-11-02T18:20:00Z',
+    tags: Array.from({ length: 16 }, (_, index) => `landscape_detail_${index}`) };
+  const existing = work(20, metadata), added = work(21, metadata), library = [existing];
+  const button = f.control(added);
+  Logic.groupingEvidenceSnapshot(Logic.groupWorks(library));
+  f.context.setSavedWorks('likes', library);
+  const pending = f.context.toggleSavedWork(added, 'likes');
+  f.writes[0].resolve({ saved: true, previousRevision: 'v0', revision: 'v1' });
+  await tick();
+  f.finish(0);
+  await pending;
+  const grouped = Logic.groupWorks(f.context.likes);
+  assert.equal(grouped.length, 1);
+  assert.deepEqual(grouped[0].memberKeys, [added.key, existing.key]);
+  assert.equal(button.disabled, false);
 });
 
 test('empty removals, unavailable workers and rejected warm results preserve ordinary mutations', async () => {
