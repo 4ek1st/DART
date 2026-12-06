@@ -38,7 +38,11 @@ $releaseTool = Join-Path $sourceRoot 'Updates\ReleaseTool\bin\Release\net8.0-win
 Invoke-Checked -Program dotnet -Arguments @($releaseTool,'check-base',$InstallationRoot,$sourceRoot)
 $testFiles = @(Get-ChildItem -LiteralPath 'tests' -Filter '*.test.cjs' -File | Select-Object -ExpandProperty FullName)
 Invoke-Checked node (@('--test','--test-concurrency=1') + $testFiles)
-Invoke-Checked -Program dotnet -Arguments @('run','--project','tests/Rule34FixtureTests.csproj','-c','Release')
+# Keep the native timing checks in the standalone test process. Running the
+# same fixture under the SDK project runner has produced false timing failures.
+Invoke-Checked -Program dotnet -Arguments @('build','tests/Rule34FixtureTests.csproj','-c','Release','--nologo')
+$nativeFixtures = Join-Path $sourceRoot 'tests\bin\Release\net8.0-windows\Rule34FixtureTests.dll'
+Invoke-Checked -Program dotnet -Arguments @($nativeFixtures)
 Invoke-Checked -Program dotnet -Arguments @('run','--project','tests/privacy/PrivacyFixtureTests.csproj','-c','Release')
 Invoke-Checked -Program dotnet -Arguments @('run','--project','tests/updates/UpdateSystemTests.csproj','-c','Release')
 $output = Join-Path $env:TEMP ('DART-release-' + $Version + '-' + [Guid]::NewGuid().ToString('N'))
