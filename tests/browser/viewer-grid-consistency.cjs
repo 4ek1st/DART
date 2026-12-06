@@ -382,14 +382,18 @@ async function exercise(surface) {
       await compare(page, surface, 'video-filter-space', filtered.cards[0], 'window');
       await arrow(page, surface, 'video-filter-next', 'ArrowRight', filtered.cards[1], 'window');
       await page.keyboard.press('Escape');
-      const currentRecent = surface === 'recent' ? await page.evaluate(() => recent.map(item => item.key)) : null;
+      const currentRecent = surface === 'recent' ? await page.evaluate(() =>
+        CatalogLogic.groupWorks(recent).map(item => item.key)) : null;
       await switchTo('images');
       const pictures = await snapshot(page);
       check(pictures.cards.length > 8 && pictures.cards.every(item => !item.video), `${surface}:media-filter:images-only`);
-      check(pictures.cards.map(item => item.key).join() === imageCards.map(item => item.key).join(), `${surface}:media-filter:image-order`);
+      check(pictures.cards.map(item => item.key).join() === imageCards.map(item => item.key).join(), `${surface}:media-filter:image-order`,
+        { expected: imageCards.map(item => item.key), actual: pictures.cards.map(item => item.key) });
       await switchTo('all');
-      check((await snapshot(page)).cards.map(item => item.key).join() === (currentRecent || before.cards.map(item => item.key)).join(),
-        `${surface}:media-filter:all-restores-order`);
+      const expectedAll = currentRecent || before.cards.map(item => item.key);
+      const actualAll = (await snapshot(page)).cards.map(item => item.key);
+      check(actualAll.join() === expectedAll.join(), `${surface}:media-filter:all-restores-order`,
+        { expected: expectedAll, actual: actualAll });
       if (surface === 'favorites') {
         for (const value of ['tag', 'character']) {
           await page.locator(`[data-action="favorites-type"][data-value="${value}"]`).click();
@@ -410,7 +414,12 @@ async function exercise(surface) {
   fs.mkdirSync(output, { recursive: true });
   try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.DART_BROWSER_EXE });
-    const prep = await browser.newPage(); videoBytes = await makeVideo(prep); await prep.close();
+    if (process.env.DART_QA_VIDEO) videoBytes = fs.readFileSync(process.env.DART_QA_VIDEO);
+    else {
+      const prep = await browser.newPage();
+      videoBytes = await makeVideo(prep);
+      await prep.close();
+    }
     for (const surface of surfaces) {
       console.log(`Matrix ${surface}`);
       try { await exercise(surface); }

@@ -161,7 +161,6 @@ const sourceKeyHint = source =>
   source === 'gelbooru' && !settings.hasApiKey ||
     source === 'rule34' && !settings.hasRule34ApiKey ? ' · нужен ключ' : '';
 const searchMediaLookahead = 2;
-const catalogMediaViews = new WeakMap();
 let recent = [];
 let viewedTokens = new Set();
 const viewedPending = new Set();
@@ -1214,7 +1213,7 @@ async function loadSearch(tab, append = false, retryFailed = false, retrySources
     tab.artworkGeneration = (tab.artworkGeneration || 0) + 1;
     delete tab.resumePrefetchAt;
     tab.page = 0; tab.items = initialItems || []; tab.errors = {}; tab.hasMore = true;
-    delete tab.curationViews;
+    if (!initialItems) delete tab.curationViews;
     tab.loadError = false;
     if (!initialItems) {
       tab.virtualState = {};
@@ -1351,19 +1350,24 @@ function changeFeedMedia(tab, media) {
   if (catalog) {
     const key = JSON.stringify([clearCatalogResponses.revision, tab.query, tab.profileRef, selectedRating(tab),
       tab.sort, tab.selectedSources]);
-    let view = catalogMediaViews.get(tab);
-    if (view?.key !== key) catalogMediaViews.set(tab, view = { key, modes: {} });
+    const views = changeFeedMedia.views ||= new WeakMap();
+    let view = views.get(tab);
+    if (view?.key !== key) views.set(tab, view = { key, modes: {} });
     // Keep settled lists by reference, together with the cursors for their
     // upstream page sizes. A mode change never copies the collection.
     const fields = ['items', 'errors', 'hasMore', 'page', 'loadError', 'sourcePages', 'pausedSources',
       'rule34RetryAt', 'sourceRetryAt', 'sourceServerRetryAt', 'searchPageStats',
-      'searchMediaEmptyPages', 'profile', 'profileError', 'profileGridItems'];
+      'searchMediaEmptyPages', 'profile', 'profileError', 'profileGridItems', 'curationViews'];
     if (!tab.loading && !tab.loadError && !tab.profileError && tab.started)
       view.modes[previous] = Object.fromEntries(fields.map(field => [field, tab[field]]));
     saved = view.modes[media];
     if (!saved) {
       const candidates = view.modes.all?.items ?? tab.items;
-      if (media === 'all' || candidates.some(item => CatalogLogic.matchesSearchMedia(item, media))) initialItems = candidates;
+      if (media === 'all' || candidates.some(item => CatalogLogic.matchesSearchMedia(item, media))) {
+        initialItems = candidates;
+        const order = view.modes.all?.curationViews ?? tab.curationViews;
+        tab.curationViews = order ? new Map(order) : undefined;
+      } else delete tab.curationViews;
     }
     tab.searchController?.abort();
     tab.profileController?.abort();
@@ -1532,7 +1536,7 @@ const groupRepairs = {
     recent = replace(recent);
     localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
     for (const tab of tabs) {
-      catalogMediaViews.delete(tab);
+      changeFeedMedia.views?.delete(tab);
       for (const field of ['items', 'related', 'creatorWorks', 'creatorCandidates', 'profileGridItems'])
         if (tab[field]) tab[field] = replace(tab[field]);
       let followChanged = false;
@@ -3031,6 +3035,7 @@ function applyContentPreferences(saved) {
   if (curationChanged) {
     const context = curationContext();
     for (const tab of tabs) {
+      if (typeof changeFeedMedia === 'function') changeFeedMedia.views?.delete(tab);
       delete tab.curationViews;
       delete tab.profileGridItems;
       delete tab.profileGridRating;
@@ -3504,7 +3509,7 @@ async function loadProfile(tab, append = false, initialItems = null) {
     tab.items = initialItems || []; tab.page = 0; tab.profileError = false;
     tab.errors = {};
     delete tab.searchMediaEmptyPages;
-    delete tab.curationViews;
+    if (!initialItems) delete tab.curationViews;
     tab.hasMore = true; tab.loadError = false;
     if (!initialItems) tab.virtualState = {};
   }
