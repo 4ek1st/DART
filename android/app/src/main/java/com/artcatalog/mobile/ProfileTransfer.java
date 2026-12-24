@@ -14,9 +14,18 @@ import java.io.*;
 final class ProfileTransfer {
     static final int MAX_BYTES=20*1024*1024;
     static final class Merge {
-        final JSONObject mobile,added,skipped;
+        final JSONObject mobile,added,skipped,omitted;
         final boolean changed;
-        Merge(JSONObject mobile,JSONObject added,JSONObject skipped,boolean changed){this.mobile=mobile;this.added=added;this.skipped=skipped;this.changed=changed;}
+        /** Omitted counts only what a full list had no room for; the user has to hear about it. */
+        Merge(JSONObject mobile,JSONObject added,JSONObject skipped,JSONObject omitted,boolean changed){this.mobile=mobile;this.added=added;this.skipped=skipped;this.omitted=omitted;this.changed=changed;}
+    }
+    /** What an export shortened or left out, by kind. The caller shows it: an incomplete backup is never silent. */
+    static final class Omissions {
+        private final Map<String,Set<String>> kinds=new LinkedHashMap<>();
+        void add(String kind,String name){kinds.computeIfAbsent(kind,key->new LinkedHashSet<>()).add(name);}
+        Set<String> names(String kind){return kinds.getOrDefault(kind,Set.of());}
+        Set<String> kinds(){return kinds.keySet();}
+        boolean isEmpty(){return kinds.isEmpty();}
     }
     private static List<Object> values(JSONArray array){List<Object> result=new ArrayList<>();for(int i=0;i<array.length();i++)result.add(array.opt(i));return result;}
     /** Native insertion history is oldest first; the portable history contract is newest first. */
@@ -68,7 +77,7 @@ final class ProfileTransfer {
     }
     private static String string(Object value,String field,int max){if(!(value instanceof String)||((String)value).length()>max)throw invalid(field);return (String)value;}
     private static final Pattern WORK_KEY=Pattern.compile("(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9]{1,100}");
-    private static final Pattern IDENTITY=Pattern.compile("(?:hash:[a-fA-F0-9]{32}|group:(?:media:[a-fA-F0-9]{64}|pixiv:[0-9]{5,12}|(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9:_-]{1,180})|original:(?:x-status:[0-9]{5,25}|discord-attachment:[0-9]{5,25}:[0-9]{5,25}))");
+    private static final Pattern IDENTITY=Pattern.compile("(?:hash:[a-fA-F0-9]{32}|group:(?:media:[a-fA-F0-9]{64}|pixiv:[0-9]{5,12}|(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9:_-]{1,180})|original:(?:x-status:[0-9]{5,25}|deviantart-art:[0-9]{5,15}|discord-attachment:[0-9]{5,25}:[0-9]{5,25}))");
     private static final Pattern SECRET_QUERY=Pattern.compile("(?:user_?id|api_?key|access_?token|refresh_?token|token|authorization|password|key|signature|sig|policy|key-pair-id|x-amz-.+)",Pattern.CASE_INSENSITIVE);
     private static boolean controls(String value){for(int i=0;i<value.length();i++)if(Character.isISOControl(value.charAt(i)))return true;return false;}
     private static boolean catalogKey(String key){return WORK_KEY.matcher(key).matches();}
@@ -114,8 +123,8 @@ final class ProfileTransfer {
                 JSONArray values=array(input,field,100000);total+=values.length();if(total>100000)throw invalid("слишком много работ");
                 JSONArray records=new JSONArray();for(int i=0;i<values.length();i++){JSONObject post=values.optJSONObject(i);if(post==null)throw invalid(field);records.put(post(post));}result.put(field,records);
             }
-            result.put("viewedIdentities",strings(array(input,"viewedIdentities",200000),"viewedIdentities",250,ProfileTransfer::identity));
-            result.put("favoriteTags",strings(array(input,"favoriteTags",100),"favoriteTags",100,ProfileTransfer::tag));
+            result.put("viewedIdentities",strings(array(input,"viewedIdentities",VIEWED),"viewedIdentities",250,ProfileTransfer::identity));
+            result.put("favoriteTags",strings(array(input,"favoriteTags",FAVORITE_TAGS),"favoriteTags",100,ProfileTransfer::tag));
             JSONArray follows=new JSONArray();for(Object raw:values(array(input,"follows",2000))){if(!(raw instanceof JSONObject))throw invalid("follows");follows.put(follow((JSONObject)raw));}result.put("follows",follows);
             Object rawTags=input.opt("recommendationTags");if(rawTags==JSONObject.NULL)rawTags=null;if(rawTags!=null&&!(rawTags instanceof JSONObject))throw invalid("recommendationTags");
             result.put("recommendationTags",choices((JSONObject)rawTags));
@@ -165,8 +174,10 @@ final class ProfileTransfer {
         }
         return result.put("seenKeys",seenKeys).put("seenAt",seenAt);
     }
-    private static boolean artistId(String value){if(value.isBlank()||value.length()>100)return false;for(int i=0;i<value.length();i++){char c=value.charAt(i);if(!Character.isLetterOrDigit(c)&&"_-.() ".indexOf(c)<0)return false;}return true;}
+    /** The desktop's CatalogService.ValidArtistTag: ':', '*' and '~' would change the catalog query itself. */
+    private static boolean artistId(String value){if(value.isBlank()||value.length()>100)return false;for(int i=0;i<value.length();i++){char c=value.charAt(i);if(!Character.isLetterOrDigit(c)&&"_-.() +!'&/@".indexOf(c)<0)return false;}return true;}
     private static String iso(String value){if(value.isBlank())return "";try{return java.time.OffsetDateTime.parse(value).toInstant().toString();}catch(Exception invalid){throw invalid("дата");}}
+    private static String authorName(String key){return key.substring(key.indexOf(':')+1);}
     private static JSONObject preferences(JSONObject raw) throws JSONException {
         JSONObject result=new JSONObject();
         for(String field:List.of("aiMode","attributionPriority"))if(raw.has(field)){
@@ -175,7 +186,7 @@ final class ProfileTransfer {
         for(String field:List.of("hideFurry","hideViewedAndSaved","hideFollowedArtists"))if(raw.has(field)){if(!(raw.opt(field) instanceof Boolean))throw invalid(field);result.put(field,raw.getBoolean(field));}
         if(raw.has("excludedTags"))result.put("excludedTags",strings(array(raw,"excludedTags",1000),"excludedTags",100,ProfileTransfer::tag));
         if(raw.has("hiddenAuthors")){
-            JSONArray hidden=new JSONArray();for(Object value:values(array(raw,"hiddenAuthors",500))){if(!(value instanceof JSONObject))throw invalid("hiddenAuthors");JSONObject author=(JSONObject)value;
+            JSONArray hidden=new JSONArray();for(Object value:values(array(raw,"hiddenAuthors",HIDDEN_AUTHORS))){if(!(value instanceof JSONObject))throw invalid("hiddenAuthors");JSONObject author=(JSONObject)value;
                 String source=text(author,"source",20),id=text(author,"artistId",100);if(!source.equals("artist")&&!Arrays.asList(CatalogClient.SOURCES).contains(source)||!artistId(id))throw invalid("hiddenAuthors");hidden.put(new JSONObject().put("source",source).put("artistId",id).put("name",author.has("name")?text(author,"name",160):id));}result.put("hiddenAuthors",hidden);
         }
         if(raw.has("curation")){if(!(raw.opt("curation") instanceof JSONObject))throw invalid("curation");JSONObject curation=new JSONObject();for(String field:List.of("enabled","popularity","personal","freshness","resolution"))if(raw.getJSONObject("curation").has(field)){
@@ -185,23 +196,32 @@ final class ProfileTransfer {
     private static JSONArray portableIdentities(JSONArray source){JSONArray out=new JSONArray();for(Object value:values(source)){if(!(value instanceof String))throw invalid("identityKeys");String key=(String)value;if(key.length()<=250&&identity(key))out.put(key);}return out;}
     private static JSONObject localPost(JSONObject source) throws JSONException {JSONObject result=copy(source);if(result.has("identityKeys"))result.put("identityKeys",portableIdentities(array(result,"identityKeys",2000)));JSONArray members=new JSONArray();for(Object member:values(array(result,"groupMembers",100))){if(!(member instanceof JSONObject))throw invalid("groupMembers");members.put(localPost((JSONObject)member));}result.put("groupMembers",members);return result;}
     private static JSONArray recentKeys(Collection<String> keys){List<String> list=new ArrayList<>(keys);return new JSONArray(list.subList(Math.max(0,list.size()-4000),list.size()));}
-    static JSONObject export(JSONObject mobile) throws JSONException {
+    private static final int TITLE=999;
+    private static String shorten(String value,int max){if(value.length()<=max)return value;int end=max-1;if(Character.isHighSurrogate(value.charAt(end-1)))end--;return value.substring(0,end)+"\u2026";}
+    private static void shortenTitle(JSONObject post,String key,Omissions left) throws JSONException {if(post.optString("title").length()>TITLE){post.put("title",shorten(post.optString("title"),TITLE));left.add("titles",key);}JSONArray members=post.optJSONArray("groupMembers");if(members!=null)for(int i=0;i<members.length();i++){JSONObject member=members.optJSONObject(i);if(member!=null)shortenTitle(member,key,left);}}
+    /** A list longer than the format allows loses its last entries, by name. */
+    private static JSONArray limited(JSONObject mobile,String field,int limit,Omissions left,java.util.function.Function<Object,String> name){JSONArray all=mobile.optJSONArray(field);if(left==null||all==null||all.length()<=limit)return array(mobile,field,limit);JSONArray kept=new JSONArray();for(int i=0;i<all.length();i++)if(i<limit)kept.put(all.opt(i));else left.add(field,name.apply(all.opt(i)));return kept;}
+    static JSONObject export(JSONObject mobile) throws JSONException {return export(mobile,null);}
+    /** With omissions, records the format cannot hold are left out and reported. Without, the first one rejects the document. */
+    static JSONObject export(JSONObject mobile,Omissions left) throws JSONException {
         JSONObject result=new JSONObject().put("format","dart-profile").put("version",1).put("createdAt",Instant.now().toString()).put("platform","android");
         for(String field:List.of("likes","bookmarks","history")){JSONArray values=new JSONArray();JSONArray nativeOrder=array(mobile,field,100000);if(field.equals("history"))nativeOrder=reversed(nativeOrder);for(Object raw:values(nativeOrder)){
             if(!(raw instanceof JSONObject))throw invalid(field);JSONObject item=localPost((JSONObject)raw);
-            item.put("key",item.optString("source")+":"+item.optString("id"));if(!item.has("popularityCount"))item.put("popularityCount",item.optInt("score"));values.put(post(item));}result.put(field,values);}
+            String key=item.optString("source")+":"+item.optString("id");item.put("key",key);if(!item.has("popularityCount"))item.put("popularityCount",item.optInt("score"));if(left!=null)shortenTitle(item,key,left);
+            try{values.put(post(item));}catch(IllegalArgumentException unsupported){if(left==null)throw unsupported;left.add(field,key);}}result.put(field,values);}
         if("artcatalog-mobile".equals(mobile.optString("format"))&&mobile.optInt("version")==1&&!mobile.has("likes"))result.put("likes",new JSONArray(result.getJSONArray("bookmarks").toString()));
-        result.put("viewedIdentities",portableIdentities(array(mobile,"viewedIdentities",200000))).put("favoriteTags",array(mobile,"favoriteTags",100)).put("recommendationTags",choices(mobile.optJSONObject("recommendationTags")));
-        JSONArray follows=new JSONArray();for(Object raw:values(array(mobile,"follows",2000))){
+        JSONArray viewed=portableIdentities(left==null?array(mobile,"viewedIdentities",VIEWED):mobile.optJSONArray("viewedIdentities")==null?new JSONArray():mobile.getJSONArray("viewedIdentities"));int surplus=viewed.length()-VIEWED;if(surplus>0){JSONArray newest=new JSONArray();for(int i=0;i<viewed.length();i++)if(i<surplus)left.add("viewedIdentities",viewed.getString(i));else newest.put(viewed.get(i));viewed=newest;}
+        result.put("viewedIdentities",viewed).put("favoriteTags",limited(mobile,"favoriteTags",FAVORITE_TAGS,left,String::valueOf)).put("recommendationTags",choices(mobile.optJSONObject("recommendationTags")));
+        JSONArray follows=new JSONArray();for(Object raw:values(limited(mobile,"follows",2000,left,raw->raw instanceof JSONObject?((JSONObject)raw).optString("tag").replaceFirst("^user:",""):""))){
             if(!(raw instanceof JSONObject))throw invalid("follows");JSONObject value=(JSONObject)raw;String source=value.optString("source"),id=value.optString("tag",value.optString("artistId"));
             boolean uploader=!source.isBlank()&&!source.equals("artist");if(uploader)id=id.replaceFirst("^user:","");
-            JSONObject f=new JSONObject().put("role",uploader?"uploader":"artist").put("source",uploader?source:"artist").put("artistId",id).put("name",value.optString("name",id)).put("followedAt",value.optString("followedAt"));
+            JSONObject f=new JSONObject().put("role",uploader?"uploader":"artist").put("source",uploader?source:"artist").put("artistId",id).put("name",shorten(value.optString("name",id),160)).put("followedAt",value.optString("followedAt"));
             f.put("gelbooruTag",value.optString("gelbooruTag"));JSONObject keys=value.optJSONObject("seenKeys");keys=keys==null?new JSONObject():copy(keys);JSONArray nativeSeen=value.optJSONArray("seen");if(nativeSeen!=null)for(String rating:List.of("general","explicit","all")){LinkedHashSet<String> merged=new LinkedHashSet<>();JSONArray old=keys.optJSONArray(rating);if(old!=null)for(Object key:values(old))merged.add(String.valueOf(key));for(Object key:values(nativeSeen))merged.add(String.valueOf(key));keys.put(rating,recentKeys(merged));}f.put("seenKeys",keys);
-            f.put("seenAt",value.optJSONObject("seenAt")==null?new JSONObject():value.getJSONObject("seenAt"));follows.put(follow(f));
+            f.put("seenAt",value.optJSONObject("seenAt")==null?new JSONObject():value.getJSONObject("seenAt"));try{follows.put(follow(f));}catch(IllegalArgumentException unsupported){if(left==null)throw unsupported;left.add("follows",id);}
         }result.put("follows",follows);
         JSONObject prefs=mobile.optJSONObject("preferences")==null?new JSONObject():copy(mobile.getJSONObject("preferences"));
         if(prefs.opt("excludedTags") instanceof String)prefs.put("excludedTags",new JSONArray(CatalogLogic.excludedTags(prefs.getString("excludedTags"))));
-        JSONArray hidden=new JSONArray();for(Object value:values(array(mobile,"hiddenAuthors",500)))if(value instanceof String){String key=(String)value;int at=key.indexOf(':');if(at>0)hidden.put(new JSONObject().put("source",key.substring(0,at)).put("artistId",key.substring(at+1)));}
+        JSONArray hidden=new JSONArray();for(Object value:values(limited(mobile,"hiddenAuthors",HIDDEN_AUTHORS,left,key->authorName(String.valueOf(key)))))if(value instanceof String){String key=(String)value;int at=key.indexOf(':');if(at>0&&left!=null&&!artistId(key.substring(at+1)))left.add("hiddenAuthors",authorName(key));else if(at>0)hidden.put(new JSONObject().put("source",key.substring(0,at)).put("artistId",key.substring(at+1)));}
         if(!prefs.has("hiddenAuthors"))prefs.put("hiddenAuthors",hidden);result.put("preferences",preferences(prefs));
         JSONArray groups=mobile.optJSONArray("recommendationExposureGroups");if(groups==null){groups=new JSONArray();for(Object key:values(array(mobile,"recentSuggestions",200000))){String normalized=String.valueOf(key).replaceFirst("^key:","");if(catalogKey(normalized))groups.put(new JSONArray().put(normalized));}while(groups.length()>512)groups.remove(0);}
         result.put("recommendationExposureGroups",groups);return result;
@@ -209,6 +229,7 @@ final class ProfileTransfer {
     static JSONObject counts(JSONObject document) throws JSONException {JSONObject result=new JSONObject();for(String field:List.of("likes","bookmarks","history","follows","viewedIdentities","favoriteTags"))result.put(field,document.optJSONArray(field)==null?0:document.getJSONArray(field).length());result.put("recommendationTags",document.optJSONObject("recommendationTags")==null?0:document.getJSONObject("recommendationTags").length());return result;}
     private static int root(int[] roots,int index){while(roots[index]!=index){roots[index]=roots[roots[index]];index=roots[index];}return index;}
     private static final class SavedMerge {final JSONArray records;final int added;SavedMerge(JSONArray records,int added){this.records=records;this.added=added;}}
+    static final int HISTORY=200,FAVORITE_TAGS=100,HIDDEN_AUTHORS=500,VIEWED=200000;
     private static SavedMerge mergeSaved(JSONArray current,JSONArray incoming) throws JSONException {
         List<Post> posts=new ArrayList<>(current.length()+incoming.length());for(Object value:values(current))posts.add(Post.fromJson((JSONObject)value));int localCount=posts.size();for(Object value:values(incoming))posts.add(Post.fromJson((JSONObject)value));
         int[] roots=new int[posts.size()],sizes=new int[posts.size()];Map<String,Integer> aliases=new HashMap<>();
@@ -216,6 +237,11 @@ final class ProfileTransfer {
         LinkedHashMap<Integer,List<Post>> groups=new LinkedHashMap<>();Set<Integer> localGroups=new HashSet<>();
         for(int i=0;i<posts.size();i++){int root=root(roots,i);groups.computeIfAbsent(root,key->new ArrayList<>()).add(posts.get(i));if(i<localCount)localGroups.add(root);}
         JSONArray records=new JSONArray();int added=0;for(Map.Entry<Integer,List<Post>> entry:groups.entrySet()){records.put(mergeSavedGroup(entry.getValue()).toJson());if(!localGroups.contains(entry.getKey()))added++;}return new SavedMerge(records,added);
+    }
+    /** Works opened on this phone stay the newest. Imported ones go below them, into the places that are still free. */
+    private static SavedMerge olderHistory(SavedMerge merged,List<Object> unlisted){
+        List<Object> all=values(merged.records),ordered=new ArrayList<>(all.subList(all.size()-merged.added,all.size()));ordered.addAll(all.subList(0,all.size()-merged.added));
+        int surplus=Math.max(0,ordered.size()-HISTORY);unlisted.addAll(ordered.subList(0,surplus));return new SavedMerge(new JSONArray(ordered.subList(surplus,ordered.size())),Math.max(0,merged.added-surplus));
     }
     /** A connected exact-identity component preserves local scalar metadata and unions its aliases. */
     private static Post mergeSavedGroup(List<Post> records) throws JSONException {
@@ -240,15 +266,17 @@ final class ProfileTransfer {
         JSONArray members=new JSONArray();if(complete&&provenance.keySet().containsAll(arrays.get("memberKeys"))){if(provenance.size()>100)throw invalid("groupMembers");for(Post member:provenance.values()){JSONObject item=member.toJson();item.put("groupMembers",new JSONArray()).put("memberKeys",new JSONArray().put(member.key()));members.put(item);}merged.put("groupingVersion",2);}else merged.put("groupingVersion",0);
         merged.put("groupMembers",members);return Post.fromJson(merged);
     }
+    private static void addAll(Set<String> target,JSONArray arriving,java.util.function.Function<Object,String> name,int limit,String field,JSONObject omitted) throws JSONException {int surplus=0;for(Object raw:values(arriving)){String value=name.apply(raw);if(target.size()<limit)target.add(value);else if(!target.contains(value))surplus++;}if(surplus>0)omitted.put(field,surplus);}
     static Merge merge(JSONObject local,JSONObject incoming,boolean applySettings) throws JSONException {
-        JSONObject next=copy(local),added=new JSONObject(),skipped=new JSONObject();
+        JSONObject next=copy(local),added=new JSONObject(),skipped=new JSONObject(),omitted=new JSONObject();
+        List<Object> unlisted=new ArrayList<>();
         for(String field:List.of("likes","bookmarks","history")){
-            JSONArray current=next.optJSONArray(field);if(current==null)current=new JSONArray();JSONArray arriving=incoming.getJSONArray(field);if(field.equals("history"))arriving=reversed(arriving);SavedMerge merged=mergeSaved(current,arriving);next.put(field,merged.records);added.put(field,merged.added);skipped.put(field,incoming.getJSONArray(field).length()-merged.added);
+            JSONArray current=next.optJSONArray(field);if(current==null)current=new JSONArray();JSONArray arriving=incoming.getJSONArray(field);if(field.equals("history"))arriving=reversed(arriving);SavedMerge merged=mergeSaved(current,arriving);if(field.equals("history"))merged=olderHistory(merged,unlisted);next.put(field,merged.records);added.put(field,merged.added);skipped.put(field,incoming.getJSONArray(field).length()-merged.added);
         }
         for(String field:List.of("viewedIdentities","favoriteTags")){
-            LinkedHashSet<String> values=new LinkedHashSet<>();JSONArray current=next.optJSONArray(field);if(current!=null)for(Object raw:values(current))values.add(String.valueOf(raw));int before=values.size();for(Object raw:values(incoming.getJSONArray(field)))values.add(String.valueOf(raw));next.put(field,new JSONArray(values));added.put(field,values.size()-before);skipped.put(field,incoming.getJSONArray(field).length()-(values.size()-before));
+            LinkedHashSet<String> values=new LinkedHashSet<>();JSONArray current=next.optJSONArray(field);if(current!=null)for(Object raw:values(current))values.add(String.valueOf(raw));int before=values.size();addAll(values,incoming.getJSONArray(field),raw->String.valueOf(raw),field.equals("favoriteTags")?FAVORITE_TAGS:Integer.MAX_VALUE,field,omitted);next.put(field,new JSONArray(values));added.put(field,values.size()-before);skipped.put(field,incoming.getJSONArray(field).length()-(values.size()-before));
         }
-        LinkedHashSet<String> viewed=new LinkedHashSet<>();for(Object key:values(next.getJSONArray("viewedIdentities")))viewed.add(String.valueOf(key));for(Object raw:values(next.getJSONArray("history")))viewed.addAll(WorkGrouping.viewedTokens(Post.fromJson((JSONObject)raw)));next.put("viewedIdentities",new JSONArray(viewed));
+        LinkedHashSet<String> viewed=new LinkedHashSet<>();for(Object key:values(next.getJSONArray("viewedIdentities")))viewed.add(String.valueOf(key));unlisted.addAll(values(next.getJSONArray("history")));for(Object raw:unlisted)viewed.addAll(WorkGrouping.viewedTokens(Post.fromJson((JSONObject)raw)));next.put("viewedIdentities",new JSONArray(viewed));
         JSONObject tags=choices(next.optJSONObject("recommendationTags"));int beforeTags=tags.length();for(String tag:keys(incoming.getJSONObject("recommendationTags")))if(!tags.has(tag)||applySettings)tags.put(tag,incoming.getJSONObject("recommendationTags").getString(tag));if(tags.length()>1000)throw invalid("recommendationTags");next.put("recommendationTags",tags);added.put("recommendationTags",tags.length()-beforeTags);skipped.put("recommendationTags",incoming.getJSONObject("recommendationTags").length()-(tags.length()-beforeTags));
         LinkedHashMap<String,JSONObject> authors=new LinkedHashMap<>();JSONArray currentFollows=next.optJSONArray("follows");if(currentFollows!=null)for(Object raw:values(currentFollows)){JSONObject f=(JSONObject)raw;authors.put(f.optString("key"),copy(f));}int before=authors.size();
         for(Object raw:values(incoming.getJSONArray("follows"))){
@@ -265,8 +293,8 @@ final class ProfileTransfer {
             if(incomingPrefs.has("curation")){JSONObject curation=prefs.optJSONObject("curation");curation=curation==null?new JSONObject():copy(curation);JSONObject selected=incomingPrefs.getJSONObject("curation");for(String field:keys(selected))curation.put(field,selected.get(field));prefs.put("curation",curation);}
             if(incomingPrefs.has("excludedTags")){LinkedHashMap<String,String> excluded=new LinkedHashMap<>();Object old=prefs.opt("excludedTags");if(old instanceof String){for(String raw:((String)old).split("[,\\r\\n]+")){String tag=raw.trim();if(!tag.isBlank())excluded.putIfAbsent(CatalogLogic.normalizeTag(tag),tag);}}else if(old instanceof JSONArray)for(Object raw:values((JSONArray)old)){String tag=String.valueOf(raw);excluded.putIfAbsent(CatalogLogic.normalizeTag(tag),tag);}for(Object raw:values(incomingPrefs.getJSONArray("excludedTags"))){String tag=String.valueOf(raw);excluded.putIfAbsent(CatalogLogic.normalizeTag(tag),tag);}if(excluded.size()>1000)throw invalid("excludedTags");prefs.put("excludedTags",String.join(", ",excluded.values()));}
             next.put("preferences",prefs);
-            LinkedHashSet<String> hidden=new LinkedHashSet<>();JSONArray old=next.optJSONArray("hiddenAuthors");if(old!=null)for(Object key:values(old))hidden.add(String.valueOf(key));JSONArray importHidden=incomingPrefs.optJSONArray("hiddenAuthors");if(importHidden!=null)for(Object raw:values(importHidden)){JSONObject a=(JSONObject)raw;hidden.add(a.getString("source")+":"+a.getString("artistId"));}next.put("hiddenAuthors",new JSONArray(hidden));
+            LinkedHashSet<String> hidden=new LinkedHashSet<>();JSONArray old=next.optJSONArray("hiddenAuthors");if(old!=null)for(Object key:values(old))hidden.add(String.valueOf(key));JSONArray importHidden=incomingPrefs.optJSONArray("hiddenAuthors");if(importHidden!=null)addAll(hidden,importHidden,raw->((JSONObject)raw).optString("source")+":"+((JSONObject)raw).optString("artistId"),HIDDEN_AUTHORS,"hiddenAuthors",omitted);next.put("hiddenAuthors",new JSONArray(hidden));
         }
-        return new Merge(next,added,skipped,!equal(local,next));
+        return new Merge(next,added,skipped,omitted,!equal(local,next));
     }
 }

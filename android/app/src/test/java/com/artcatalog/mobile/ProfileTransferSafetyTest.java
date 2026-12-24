@@ -55,6 +55,21 @@ public class ProfileTransferSafetyTest {
         JSONObject profile=portable();profile.put("viewedIdentities",new JSONArray().put("original:x-status:12345").put("original:discord-attachment:12345:67890").put("group:pixiv:12345").put("group:rule34:parent:99").put("group:media:"+"a".repeat(64)).put("hash:"+"b".repeat(32)).put("key:danbooru:1"));
         assertEquals(7,ProfileTransfer.parse(profile.toString()).getJSONArray("viewedIdentities").length());profile.getJSONArray("viewedIdentities").put("group:arbitrary");reject(profile);
     }
+    @Test public void authorTagsWithDesktopPunctuationTravelBothWays() throws Exception {
+        List<String> names=List.of("gin'ichi","artist!","a+b","m&m","artist/name","user@home","plain_artist","name_(style)");JSONObject phone=local();
+        for(String name:names){phone.getJSONArray("follows").put(new JSONObject().put("key","artist:"+name).put("tag",name).put("source","").put("name",name));phone.getJSONArray("follows").put(new JSONObject().put("key","rule34:"+name).put("tag","user:"+name).put("source","rule34").put("name",name));}
+        JSONArray hidden=new JSONArray();for(String name:names)hidden.put("artist:"+name).put("gelbooru:"+name);phone.put("hiddenAuthors",hidden);
+        JSONObject file=ProfileTransfer.parse(ProfileTransfer.export(phone).toString());assertEquals(16,file.getJSONArray("follows").length());assertEquals(16,file.getJSONObject("preferences").getJSONArray("hiddenAuthors").length());
+        JSONObject other=ProfileTransfer.merge(local(),file,true).mobile;Set<String> keys=new HashSet<>();for(int i=0;i<16;i++)keys.add(other.getJSONArray("follows").getJSONObject(i).getString("key"));
+        for(String name:names){assertTrue(name,keys.contains("artist:"+name));assertTrue(name,keys.contains("rule34:"+CatalogLogic.normalizeTag(name)));}assertEquals(hidden.toString(),other.getJSONArray("hiddenAuthors").toString());
+        for(String query:List.of("artist:name","any*","~artist","100%","a,b","a\"b")){JSONObject bad=portable();bad.getJSONArray("follows").put(new JSONObject().put("role","artist").put("source","artist").put("artistId",query));reject(bad);}
+    }
+    @Test public void deviantArtIdentityIsAcceptedLikeOnTheDesktop() throws Exception {
+        JSONObject profile=portable();profile.getJSONArray("viewedIdentities").put("original:deviantart-art:12345").put("original:deviantart-art:123456789012345");profile.getJSONArray("likes").put(post("danbooru",1).put("identityKeys",new JSONArray().put("original:deviantart-art:987654321")));
+        JSONObject parsed=ProfileTransfer.parse(profile.toString()),exported=ProfileTransfer.export(ProfileTransfer.merge(local(),parsed,false).mobile);
+        assertTrue(exported.getJSONArray("viewedIdentities").toString().contains("original:deviantart-art:12345"));assertTrue(exported.getJSONArray("likes").getJSONObject(0).getJSONArray("identityKeys").toString().contains("original:deviantart-art:987654321"));
+        for(String wrong:List.of("original:deviantart-art:1234","original:deviantart-art:1234567890123456","original:deviantart-art:12a45")){JSONObject bad=portable();bad.getJSONArray("viewedIdentities").put(wrong);reject(bad);}
+    }
     @Test public void malformedNestedMetadataRejectsTheEntireDocument() throws Exception {
         for(String malformed:List.of("{imageRecords:[7]}","{imageRecords:[{url:5}]}","{participants:['wrong']}","{participants:[{tag:7}]}","{width:'900'}","{width:1.5}","{identityKeys:['untrusted:anything']}","{groupMembers:[{source:'danbooru',id:'2',groupMembers:[{source:'danbooru',id:'3'}]}]}")){
             JSONObject profile=portable();profile.getJSONArray("likes").put(post("danbooru",1));JSONObject bad=post("danbooru",2),fields=new JSONObject(malformed);for(Iterator<String> keys=fields.keys();keys.hasNext();){String key=keys.next();bad.put(key,fields.get(key));}profile.getJSONArray("likes").put(bad);reject(profile);
@@ -103,6 +118,20 @@ public class ProfileTransferSafetyTest {
         JSONObject normalized=ProfileTransfer.parse(incoming.toString());ProfileTransfer.Merge first=ProfileTransfer.merge(current,normalized,true);JSONObject settings=first.mobile.getJSONObject("preferences"),curation=settings.getJSONObject("curation");
         assertTrue(curation.getBoolean("enabled"));assertFalse(curation.getBoolean("popularity"));assertTrue(curation.getBoolean("personal"));assertFalse(curation.getBoolean("resolution"));assertEquals("cloud, blue_sky",settings.getString("excludedTags"));
         assertFalse(ProfileTransfer.merge(first.mobile,normalized,true).changed);
+    }
+    private List<String> ids(JSONArray records) throws Exception {List<String> ids=new ArrayList<>();for(int i=0;i<records.length();i++)ids.add(records.getJSONObject(i).getString("id"));return ids;}
+    private JSONObject recentlyOpened(int first,int count) throws Exception {JSONObject profile=local();for(int i=0;i<count;i++)profile.getJSONArray("history").put(post("danbooru",first+i));return profile;}
+    @Test public void importedHistoryIsOlderThanWorksOpenedOnThisPhone() throws Exception {
+        JSONObject phone=recentlyOpened(1,20),incoming=ProfileTransfer.parse(ProfileTransfer.export(recentlyOpened(1001,40)).toString());ProfileTransfer.Merge merged=ProfileTransfer.merge(phone,incoming,false);
+        List<String> expected=ids(recentlyOpened(1001,40).getJSONArray("history"));expected.addAll(ids(phone.getJSONArray("history")));
+        assertEquals("Own works stay on top of the list, which ends with the newest",expected,ids(merged.mobile.getJSONArray("history")));assertEquals(40,merged.added.getInt("history"));assertFalse(ProfileTransfer.merge(merged.mobile,incoming,false).changed);
+    }
+    @Test public void aFullHistoryKeepsEveryOwnWorkAndRepeatedImportsChangeNothing() throws Exception {
+        JSONObject phone=recentlyOpened(1,200),incoming=ProfileTransfer.parse(ProfileTransfer.export(recentlyOpened(1001,40)).toString());ProfileTransfer.Merge merged=ProfileTransfer.merge(phone,incoming,false);
+        assertEquals(ids(phone.getJSONArray("history")),ids(merged.mobile.getJSONArray("history")));assertEquals("Works that did not fit are not reported as added",0,merged.added.getInt("history"));assertEquals(40,merged.skipped.getInt("history"));
+        assertTrue("They still count as viewed",merged.mobile.getJSONArray("viewedIdentities").toString().contains("key:danbooru:1005"));assertFalse(ProfileTransfer.merge(merged.mobile,incoming,false).changed);
+        ProfileTransfer.Merge partly=ProfileTransfer.merge(recentlyOpened(1,180),incoming,false);List<String> kept=ids(partly.mobile.getJSONArray("history"));assertEquals(200,kept.size());assertEquals("The newest imported works fill the free places","1021",kept.get(0));assertEquals("1040",kept.get(19));assertEquals("1",kept.get(20));assertEquals("180",kept.get(199));assertEquals(20,partly.added.getInt("history"));
+        assertFalse(ProfileTransfer.merge(partly.mobile,incoming,false).changed);
     }
     @Test public void portableHistoryIsNewestFirstAndNativeHistoryRemainsOldestFirst() throws Exception {
         JSONObject current=local();current.put("format","artcatalog-mobile").put("version",2);current.getJSONArray("history").put(post("danbooru",1)).put(post("danbooru",2)).put(post("danbooru",3));current.getJSONArray("likes").put(post("gelbooru",4)).put(post("gelbooru",5));

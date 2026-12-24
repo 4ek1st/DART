@@ -88,6 +88,21 @@ public class CatalogTransportTest {
         CatalogTransport.Backoff state=new CatalogTransport.Backoff(()->1000);long olderRequest=state.revision("rule34");state.fail("rule34",429,0);
         state.success("rule34",olderRequest);assertEquals(31000,state.retryAt("rule34"));long nextRequest=state.revision("rule34");state.success("rule34",nextRequest);assertEquals(0,state.retryAt("rule34"));
     }
+    @Test public void requestsLostInOneNetworkDropCountAsOneFailure() {
+        AtomicLong clock=new AtomicLong(1000);CatalogTransport.Backoff state=new CatalogTransport.Backoff(clock::get);long observed=state.revision("danbooru");
+        for(int i=0;i<4;i++)assertEquals("Parallel request "+i,4000,state.fail("danbooru",0,0,observed));assertEquals(4000,state.retryAt("danbooru"));
+        clock.set(9000);assertEquals("A slow request of the same drop starts no new pause",4000,state.fail("danbooru",0,0,observed));assertEquals(0,state.retryAt("danbooru"));
+        long next=state.revision("danbooru");assertEquals("A later attempt that fails again waits longer",15000,state.fail("danbooru",0,0,next));assertEquals(15000,state.fail("danbooru",0,0,next));
+        state.success("danbooru",state.revision("danbooru"));assertEquals("Nothing is paused after an answer",0,state.fail("danbooru",0,0,next));assertEquals(0,state.retryAt("danbooru"));
+    }
+    @Test public void aManualRefreshLiftsConnectionPausesButNeverASourceLimit() {
+        AtomicLong clock=new AtomicLong(1000);CatalogTransport.Backoff state=new CatalogTransport.Backoff(clock::get);
+        state.fail("danbooru",0,0,state.revision("danbooru"));long observed=state.revision("rule34");state.fail("rule34",429,0,observed);state.fail("gelbooru",503,0,state.revision("gelbooru"));state.fail("rule34",0,0,observed);
+        assertTrue(state.connection("danbooru"));assertFalse(state.connection("rule34"));assertFalse(state.connection("sankaku"));
+        state.clearConnection();assertEquals(0,state.retryAt("danbooru"));assertFalse(state.connection("danbooru"));assertEquals(31000,state.retryAt("rule34"));assertEquals(11000,state.retryAt("gelbooru"));
+        clock.set(40000);state.fail("rule34",0,0,state.revision("rule34"));assertTrue(state.connection("rule34"));state.clearConnection();assertEquals(0,state.retryAt("rule34"));
+        assertEquals("The earlier limit still counts when the source limits again",100000,state.fail("rule34",429,0,state.revision("rule34")));
+    }
     @Test public void imageQueueIsBoundedAndMaintainsPriorityOrdering() {
         CatalogTransport.BoundedPriorityQueue<Integer> queue=new CatalogTransport.BoundedPriorityQueue<>(2);
         assertTrue(queue.offer(5));assertTrue(queue.offer(1));assertFalse(queue.offer(0));assertEquals(0,queue.remainingCapacity());assertEquals(Integer.valueOf(1),queue.poll());assertTrue(queue.offer(0));assertEquals(Integer.valueOf(0),queue.poll());

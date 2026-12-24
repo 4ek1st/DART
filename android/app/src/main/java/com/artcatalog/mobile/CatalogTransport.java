@@ -109,15 +109,23 @@ final class CatalogTransport {
     }
 
     static final class Backoff {
-        private static final class State {long until;int failures;}
+        private static final class State {long until;int failures,dropped;boolean connection;}
         private final LongSupplier clock;
         private final Map<String,State> states=new HashMap<>();
         private final Map<String,Long> revisions=new HashMap<>();
         Backoff(LongSupplier clock){this.clock=clock;}
         synchronized long retryAt(String source){State state=states.get(source);return state==null||state.until<=clock.getAsLong()?0:state.until;}
+        /** Status 0 is a lost connection. Requests that started together are lost together, so only the first one counts. */
+        synchronized long fail(String source,int status,long retryDelay,long observed){
+            if(status==0&&revision(source)!=observed){State state=states.get(source);return state==null?0:state.until;}
+            return fail(source,status,retryDelay);
+        }
+        synchronized boolean connection(String source){State state=states.get(source);return state!=null&&state.connection&&state.until>clock.getAsLong();}
+        /** A manual refresh may try a lost connection again at once. A limit set by the source itself stays. */
+        synchronized void clearConnection(){states.values().removeIf(state->{if(!state.connection)return false;state.failures=Math.max(0,state.failures-state.dropped);state.dropped=0;state.until=0;state.connection=false;return state.failures==0;});}
         synchronized long fail(String source,int status,long retryDelay){
             if(source.isBlank()||status==400||status==401||status==404||status==413||status==414||status==422)return 0;
-            State state=states.computeIfAbsent(source,key->new State());state.failures=Math.min(6,state.failures+1);
+            State state=states.computeIfAbsent(source,key->new State());state.failures=Math.min(6,state.failures+1);state.connection=status==0;if(status==0)state.dropped++;
             revisions.put(source,revision(source)+1);
             long initial=status==429?30000:status==403?30000:status>=500?10000:3000;
             long delay=Math.max(retryDelay,Math.min(120000,initial*(1L<<(state.failures-1))));

@@ -70,9 +70,13 @@ final class ArtworkVideoView extends VideoView {
                 return true;
             });
             setOnCompletionListener(player->{if(valid(selected)&&activePlayer==player&&!state.failed())start();});
-            setVideoURI(Uri.parse(url),headers);setVisibility(VISIBLE);requestLayout();
+            setVideoURI(Uri.parse(url),headers);if(startAt>0)seekTo(startAt);startAt=0;setVisibility(VISIBLE);requestLayout();
         }catch(RuntimeException failure){if(valid(selected)){failed(selected);if(playbackError!=null)playbackError.run();}}
     }
+    private int startAt;
+    /** The next source continues here, for example after a rotation rebuilt the viewer. */
+    void startAt(int position){startAt=position;}
+    int shownPosition(){try{return state.hasFrame()&&!state.failed()?getCurrentPosition():startAt;}catch(RuntimeException unavailable){return 0;}}
     void failed(long selected){
         if(!valid(selected)||!state.fail(selected))return;
         clearTimers();try{super.stopPlayback();}catch(RuntimeException ignored){}activePlayer=null;

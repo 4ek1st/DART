@@ -184,11 +184,13 @@ class CatalogClient {
         return CatalogTransport.RESPONSES.get(url,ttl,priority,scheduling->getUncached(url,scheduling));
     }
     static String provider(String url){try{String host=new URL(url).getHost().toLowerCase(Locale.ROOT);if(host.equals("api.rule34.xxx")||host.equals("rule34.xxx"))return "rule34";if(host.equals("gelbooru.com"))return "gelbooru";if(host.equals("danbooru.donmai.us"))return "danbooru";if(host.equals("sankakuapi.com"))return "sankaku";}catch(MalformedURLException ignored){}return "";}
+    private static final String DISCONNECTED="Источник не отвечает. Проверьте подключение и обновите ленту.";
+    private static ApiException paused(String source,long retry){return CatalogTransport.BACKOFF.connection(source)?new ApiException(DISCONNECTED,0,retry):new ApiException("Источник временно ограничил запросы. Повторим позже.",429,retry);}
     private static String getUncached(String url,java.util.function.IntSupplier priority) throws IOException {
         String source=provider(url);long retry=CatalogTransport.BACKOFF.retryAt(source);
-        if(retry>0)throw new ApiException("Источник временно ограничил запросы. Повторим позже.",429,retry);
+        if(retry>0)throw paused(source,retry);
         try(CatalogTransport.Capacity.Permit permit=CatalogTransport.CAPACITY.acquire(priority)){
-        retry=CatalogTransport.BACKOFF.retryAt(source);if(retry>0)throw new ApiException("Источник временно ограничил запросы. Повторим позже.",429,retry);
+        retry=CatalogTransport.BACKOFF.retryAt(source);if(retry>0)throw paused(source,retry);
         long observed=CatalogTransport.BACKOFF.revision(source);
         HttpURLConnection c=open(url);
         try{
@@ -204,7 +206,7 @@ class CatalogClient {
                 CatalogTransport.BACKOFF.success(source,observed);return out.toString(StandardCharsets.UTF_8.name());
             }
         }catch(ApiException failure){throw failure;}
-        catch(IOException failed){if(Thread.currentThread().isInterrupted())throw failed;long retryAt=CatalogTransport.BACKOFF.fail(source,0,0);throw new ApiException("Источник не ответил. Повторим позже.",0,retryAt);}
+        catch(IOException failed){if(Thread.currentThread().isInterrupted())throw failed;throw new ApiException(DISCONNECTED,0,CatalogTransport.BACKOFF.fail(source,0,0,observed));}
         finally{c.disconnect();NetworkTask.detach(c);}
         }
     }
@@ -232,9 +234,9 @@ class CatalogClient {
     }
     private static SankakuApi.Response sankakuRequestUncached(String method,String path,JSONObject body,String token,java.util.function.IntSupplier priority) throws IOException {
         boolean read=method.equals("GET");long retry=read?CatalogTransport.BACKOFF.retryAt("sankaku"):0;
-        if(retry>0)throw new ApiException("Sankaku временно ограничил запросы. Повторим позже.",429,retry);
+        if(retry>0)throw paused("sankaku",retry);
         try(CatalogTransport.Capacity.Permit permit=CatalogTransport.CAPACITY.acquire(()->read?priority.getAsInt():0)){
-        retry=read?CatalogTransport.BACKOFF.retryAt("sankaku"):0;if(retry>0)throw new ApiException("Sankaku временно ограничил запросы. Повторим позже.",429,retry);
+        retry=read?CatalogTransport.BACKOFF.retryAt("sankaku"):0;if(retry>0)throw paused("sankaku",retry);
         long observed=CatalogTransport.BACKOFF.revision("sankaku");
         if(!path.startsWith("/")||path.startsWith("//"))throw new IOException("Invalid API path");HttpURLConnection c=open("https://sankakuapi.com"+path);
         try{
@@ -249,10 +251,11 @@ class CatalogClient {
                 return new SankakuApi.Response(status,text);
             }
         }catch(ApiException failure){throw failure;}
-        catch(IOException failure){if(!read||Thread.currentThread().isInterrupted())throw failure;long retryAt=CatalogTransport.BACKOFF.fail("sankaku",0,0);throw new ApiException("Sankaku не ответил. Повторим позже.",0,retryAt);}
+        catch(IOException failure){if(!read||Thread.currentThread().isInterrupted())throw failure;throw new ApiException(DISCONNECTED,0,CatalogTransport.BACKOFF.fail("sankaku",0,0,observed));}
         finally{c.disconnect();NetworkTask.detach(c);}
         }
     }
-    void invalidateResponses(){CatalogTransport.RESPONSES.invalidate();}
+    /** The user asked for fresh results: forget cached answers and pauses that only came from a lost connection. */
+    void invalidateResponses(){CatalogTransport.RESPONSES.invalidate();CatalogTransport.BACKOFF.clearConnection();}
     void close(){for(NetworkTask<Page> task:requests)task.cancel(true);sources.shutdownNow();}
 }

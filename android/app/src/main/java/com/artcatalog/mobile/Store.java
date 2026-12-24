@@ -68,7 +68,7 @@ final class Store implements SankakuApi.Session {
                 String mode=choices.optString(tag);if(Set.of("priority","disabled").contains(mode)&&recommendationTags.size()<1000)recommendationTags.put(Recommendations.normal(tag),mode);
             }
             JSONArray suggestions=o.optJSONArray("recentSuggestions");if(suggestions!=null)for(int i=0;i<suggestions.length()&&i<400;i++)recentSuggestions.add(suggestions.optString(i));
-            readExposure(o);JSONArray favorites=o.optJSONArray("favoriteTags");if(favorites!=null)for(int i=0;i<Math.min(100,favorites.length());i++)favoriteTags.add(favorites.optString(i));
+            readExposure(o);JSONArray favorites=o.optJSONArray("favoriteTags");if(favorites!=null)for(int i=0;i<Math.min(ProfileTransfer.FAVORITE_TAGS,favorites.length());i++)favoriteTags.add(favorites.optString(i));
             readHiddenAuthors(o.optJSONArray("hiddenAuthors"));
             recommendationSeed=Math.max(0,o.optInt("recommendationSeed"));
             JSONArray f=o.optJSONArray("follows");
@@ -109,6 +109,9 @@ final class Store implements SankakuApi.Session {
     }
     private void rebuildSavedTokens(){bookmarkIndex.reset(bookmarks.values());likedIndex.reset(likes.values());}
     synchronized List<Post> bookmarks(){List<Post> list=new ArrayList<>(bookmarks.values());Collections.reverse(list);return list;}
+    private long bookmarksRevision;
+    /** Equal markers mean that the Bookmarks list would be filled with the same works again. */
+    synchronized Object bookmarksMarker(String rating){return List.of(bookmarksRevision,prefs.getString("aiMode","all"),prefs.getString("excludedTags",""),prefs.getBoolean("hideFurry",false),rating);}
     synchronized List<Post> likes(){List<Post> list=new ArrayList<>(likes.values());Collections.reverse(list);return list;}
     synchronized long likedMetadataRevision(){return likedMetadataRevision;}
     private void likedMetadataChanged(){likedMetadataRevision++;cachedTaste=null;cachedTasteRevision=Long.MIN_VALUE;}
@@ -146,7 +149,8 @@ final class Store implements SankakuApi.Session {
     }
     synchronized List<String> favoriteTags(){return new ArrayList<>(favoriteTags);}
     synchronized boolean favoriteTag(String tag){return favoriteTags.contains(CatalogLogic.normalizeTag(tag));}
-    synchronized void toggleFavoriteTag(String tag){String key=CatalogLogic.normalizeTag(tag);if(key.isBlank()||key.length()>100)return;if(!favoriteTags.remove(key)&&favoriteTags.size()<100)favoriteTags.add(key);persist();}
+    /** False means the list is full and the tag was not added. */
+    synchronized boolean toggleFavoriteTag(String tag){String key=CatalogLogic.normalizeTag(tag);if(key.isBlank()||key.length()>100)return true;if(!favoriteTags.remove(key)){if(favoriteTags.size()>=ProfileTransfer.FAVORITE_TAGS)return false;favoriteTags.add(key);}persist();return true;}
     Map<String,Boolean> curation(){Map<String,Boolean> result=new LinkedHashMap<>();for(String key:List.of("enabled","popularity","personal","freshness","resolution"))result.put(key,prefs.getBoolean("curation."+key,!key.equals("enabled")));return result;}
     private static String authorKey(String source,String id){
         String normalized=CatalogLogic.normalizeTag(id);if(normalized.isBlank()||normalized.length()>100)return "";
@@ -159,7 +163,7 @@ final class Store implements SankakuApi.Session {
         for(String uploader:post.uploaderKeys){int separator=uploader.indexOf(':');if(separator>0){String key=authorKey(uploader.substring(0,separator),uploader.substring(separator+1));if(!key.isBlank())keys.add(key);}}
         return keys;
     }
-    private void readHiddenAuthors(JSONArray values){if(values==null)return;for(int i=0;i<Math.min(200,values.length());i++){
+    private void readHiddenAuthors(JSONArray values){if(values==null)return;for(int i=0;i<Math.min(ProfileTransfer.HIDDEN_AUTHORS,values.length());i++){
         String source="",id="";Object item=values.opt(i);
         if(item instanceof JSONObject){JSONObject author=(JSONObject)item;source=author.optString("source");id=author.optString("artistId");}
         else if(item instanceof String){String key=(String)item;int separator=key.indexOf(':');if(separator>0){source=key.substring(0,separator);id=key.substring(separator+1);}}
@@ -167,22 +171,30 @@ final class Store implements SankakuApi.Session {
     }}
     synchronized List<String> hiddenAuthors(){return new ArrayList<>(hiddenAuthors);}
     synchronized boolean hiddenAuthor(String source,String id){return hiddenAuthors.contains(authorKey(source,id));}
-    synchronized void setHiddenAuthor(String source,String id,boolean hidden){String key=authorKey(source,id);if(key.isBlank())return;
-        if(hidden&&hiddenAuthors.size()<200)hiddenAuthors.add(key);else if(!hidden)hiddenAuthors.remove(key);
-        visibilityRevision++;persist();
+    /** False means the list is full and the author stays visible. */
+    synchronized boolean setHiddenAuthor(String source,String id,boolean hidden){String key=authorKey(source,id);if(key.isBlank())return true;
+        if(!hidden)hiddenAuthors.remove(key);else if(!hiddenAuthors.contains(key)){if(hiddenAuthors.size()>=ProfileTransfer.HIDDEN_AUTHORS)return false;hiddenAuthors.add(key);}
+        bookmarksRevision++;visibilityRevision++;persist();return true;
     }
-    private boolean hiddenAuthor(Post post,Set<String> hidden){return !Collections.disjoint(hidden,authorKeys(post));}
+    private boolean hiddenAuthor(Post post,Set<String> hidden){return !hidden.isEmpty()&&!Collections.disjoint(hidden,authorKeys(post));}
+    private static final class FilterSettings {final String ai,excluded;final boolean furry;final CatalogLogic.ContentFilter filter;FilterSettings(String ai,String excluded,boolean furry){this.ai=ai;this.excluded=excluded;this.furry=furry;filter=new CatalogLogic.ContentFilter(ai,CatalogLogic.excludedTags(excluded),furry);}}
+    private volatile FilterSettings filterSettings;
+    /** Shared by every list; the first read after a settings change starts with an empty memory. */
+    private CatalogLogic.ContentFilter contentFilter(){
+        String ai=prefs.getString("aiMode","all"),excluded=prefs.getString("excludedTags","");boolean furry=prefs.getBoolean("hideFurry",false);FilterSettings current=filterSettings;
+        if(current==null||!current.ai.equals(ai)||!current.excluded.equals(excluded)||current.furry!=furry)filterSettings=current=new FilterSettings(ai,excluded,furry);return current.filter;
+    }
     synchronized void markSuggested(List<Post> posts){
         List<List<String>> before=exposureGroups;
         for(Post post:posts){List<String> keys=new ArrayList<>(post.memberKeys);keys.add(0,post.key());exposureGroups=ExposureHistory.append(exposureGroups,keys);}
-        if(!before.equals(exposureGroups))persist();
+        if(!before.equals(exposureGroups))persistCache();
     }
     synchronized List<Post> history(){List<Post> list=new ArrayList<>(history.values());Collections.reverse(list);return list;}
     synchronized List<Post> catalogue(){List<Post> list=new ArrayList<>(catalogue.values());Collections.reverse(list);return list;}
-    synchronized void remember(List<Post> posts){if(posts.isEmpty())return;for(Post p:posts){catalogue.remove(p.key());catalogue.put(p.key(),p);}while(catalogue.size()>200)catalogue.remove(catalogue.keySet().iterator().next());persist();}
+    synchronized void remember(List<Post> posts){if(posts.isEmpty())return;for(Post p:posts){catalogue.remove(p.key());catalogue.put(p.key(),p);}while(catalogue.size()>200)catalogue.remove(catalogue.keySet().iterator().next());persistCache();}
     synchronized void refreshCachedPost(Post post){
         boolean identitiesChanged=false;
-        if(bookmarks.containsKey(post.key()))identitiesChanged|=bookmarkIndex.put(post);
+        if(bookmarks.containsKey(post.key())){identitiesChanged|=bookmarkIndex.put(post);bookmarksRevision++;}
         if(likes.containsKey(post.key())){identitiesChanged|=likedIndex.put(post);likedMetadataChanged();}
         for(Map<String,Post> collection:List.of(bookmarks,likes,history,catalogue,openWorks))if(collection.containsKey(post.key()))collection.put(post.key(),post);
         if(identitiesChanged)visibilityRevision++;
@@ -193,12 +205,14 @@ final class Store implements SankakuApi.Session {
     synchronized boolean pinned(Post p){return pinned.contains(p.key());}
     synchronized void pin(Post p){if(!pinned.remove(p.key()))pinned.add(p.key());persist();}
     synchronized void closeWork(Post p){if(!pinned.contains(p.key())){openWorks.remove(p.key());if(previewKey.equals(p.key()))previewKey="";persist();}}
-    boolean isHidden(Post post){Set<String> hidden;synchronized(this){hidden=new HashSet<>(hiddenAuthors);}return hiddenAuthor(post,hidden)||CatalogLogic.hidden(post,prefs.getString("aiMode","all"),CatalogLogic.excludedTags(prefs.getString("excludedTags","")),prefs.getBoolean("hideFurry",false));}
+    boolean isHidden(Post post){Set<String> hidden;synchronized(this){hidden=new HashSet<>(hiddenAuthors);}return hiddenAuthor(post,hidden)||contentFilter().hides(post);}
     List<Post> visible(List<Post> posts,boolean hideKnown){return visible(posts,hideKnown,false);}
-    List<Post> visible(List<Post> posts,boolean hideKnown,boolean hideFollowed){List<Post> filtered=new ArrayList<>();String ai=prefs.getString("aiMode","all");List<String> excluded=CatalogLogic.excludedTags(prefs.getString("excludedTags",""));boolean furry=prefs.getBoolean("hideFurry",false);Set<String> hidden,followed;synchronized(this){hidden=new HashSet<>(hiddenAuthors);followed=new HashSet<>();for(JSONObject follow:follows.values()){String source=follow.optString("source");followed.add(authorKey(source.isBlank()?"artist":source,follow.optString("tag").replaceFirst("^user:","")));if(source.isBlank()&&!follow.optString("gelbooruTag").isBlank())followed.add(authorKey("artist",follow.optString("gelbooruTag")));}}for(Post p:posts)if(!hiddenAuthor(p,hidden)&&!CatalogLogic.hidden(p,ai,excluded,furry)&&!(hideFollowed&&prefs.getBoolean("hideFollowedArtists",false)&&!Collections.disjoint(followed,authorKeys(p))))filtered.add(p);if(hideKnown&&prefs.getBoolean("hideViewedAndSaved",false)){Set<String> known=knownTokensSnapshot();filtered.removeIf(p->!Collections.disjoint(known,WorkGrouping.viewedTokens(p)));}return filtered;}
-    private synchronized Set<String> knownTokensSnapshot(){
-        if(knownTokensRevision!=visibilityRevision){Set<String> next=new HashSet<>(viewedIdentities);next.addAll(bookmarkTokens);next.addAll(likedTokens);knownTokens=Collections.unmodifiableSet(next);knownTokensRevision=visibilityRevision;}
-        return knownTokens;
+    List<Post> visible(List<Post> posts,boolean hideKnown,boolean hideFollowed){List<Post> filtered=new ArrayList<>();CatalogLogic.ContentFilter filter=contentFilter();Set<String> hidden,followed;synchronized(this){hidden=new HashSet<>(hiddenAuthors);followed=new HashSet<>();for(JSONObject follow:follows.values()){String source=follow.optString("source");followed.add(authorKey(source.isBlank()?"artist":source,follow.optString("tag").replaceFirst("^user:","")));if(source.isBlank()&&!follow.optString("gelbooruTag").isBlank())followed.add(authorKey("artist",follow.optString("gelbooruTag")));}}for(Post p:posts)if(!hiddenAuthor(p,hidden)&&!filter.hides(p)&&!(hideFollowed&&prefs.getBoolean("hideFollowedArtists",false)&&!Collections.disjoint(followed,authorKeys(p))))filtered.add(p);if(hideKnown&&prefs.getBoolean("hideViewedAndSaved",false)){Set<String> known=knownTokensSnapshot();filtered.removeIf(p->!Collections.disjoint(known,WorkGrouping.viewedTokens(p)));}return filtered;}
+    /** Only references are copied under the lock. Hashing a long viewing history there would stop every card that asks for its state. */
+    private Set<String> knownTokensSnapshot(){
+        Object[][] parts;long revision;synchronized(this){if(knownTokensRevision==visibilityRevision)return knownTokens;revision=visibilityRevision;parts=new Object[][]{viewedIdentities.toArray(),bookmarkTokens.toArray(),likedTokens.toArray()};}
+        int size=0;for(Object[] part:parts)size+=part.length;Set<String> next=new HashSet<>(size*4/3+16);for(Object[] part:parts)for(Object token:part)next.add((String)token);Set<String> frozen=Collections.unmodifiableSet(next);
+        synchronized(this){if(knownTokensRevision!=revision&&visibilityRevision==revision){knownTokens=frozen;knownTokensRevision=revision;}else if(knownTokensRevision==visibilityRevision)return knownTokens;}return frozen;
     }
     synchronized List<Post> excludeLiked(List<Post> posts){List<Post> visible=new ArrayList<>(posts.size());for(Post p:posts)if(Collections.disjoint(likedTokens,WorkGrouping.viewedTokens(p)))visible.add(p);return visible;}
     synchronized boolean saved(Post p){return !Collections.disjoint(bookmarkTokens,WorkGrouping.viewedTokens(p));}
@@ -212,7 +226,7 @@ final class Store implements SankakuApi.Session {
     synchronized boolean toggle(Post p){
         boolean add=!saved(p);
         if(add){bookmarks.put(p.key(),p);bookmarkIndex.put(p);}else{Set<String> tokens=WorkGrouping.viewedTokens(p);for(String key:bookmarkIndex.matchingKeys(tokens)){bookmarks.remove(key);bookmarkIndex.remove(key);}}
-        visibilityRevision++;persist();return add;
+        bookmarksRevision++;visibilityRevision++;persist();return add;
     }
     synchronized void visit(Post p){if(viewedIdentities.addAll(WorkGrouping.viewedTokens(p)))visibilityRevision++;history.remove(p.key());history.put(p.key(),p);while(history.size()>200)history.remove(history.keySet().iterator().next());persist();}
     synchronized List<String> searches(){return new ArrayList<>(searches);}
@@ -239,16 +253,17 @@ final class Store implements SankakuApi.Session {
         persist();
     }
     synchronized void removeFollow(String key){if(follows.remove(key)!=null)persist();}
-    synchronized Map<String,FollowingOrder.NewSnapshot> followingSnapshots(String rating,long startedAt){
-        Set<String> known=new HashSet<>(viewedIdentities);known.addAll(bookmarkTokens);known.addAll(likedTokens);
+    /** For a background thread; startedAt is the moment the user opened Following. */
+    Map<String,FollowingOrder.NewSnapshot> followingSnapshots(String rating,long startedAt){
+        Set<String> known=knownTokensSnapshot();List<JSONObject> authors=new ArrayList<>();synchronized(this){for(JSONObject follow:follows.values())authors.add(FollowingOrder.captured(follow,rating));}
         Set<String> configured=new LinkedHashSet<>(),selected=new LinkedHashSet<>();String filter=prefs.getString("source","all");for(String source:CatalogClient.SOURCES)if(configured(source)){configured.add(source);if(filter.equals("all")||filter.equals(source))selected.add(source);}
         if(selected.isEmpty()&&!filter.equals("all")&&Arrays.asList(CatalogClient.SOURCES).contains(filter))selected.add(filter);
         // A filtered visit advances that provider only. Its portable all-provider timestamp
         // must not make an unselected or failed provider's unseen works look old later.
-        return FollowingOrder.snapshots(follows.values(),rating,startedAt,follow->{String scope=follow.optString("source");return scope.isBlank()?selected:Set.of(scope);},follow->{String scope=follow.optString("source");return scope.isBlank()?configured:Set.of(scope);},known);
+        return FollowingOrder.snapshotsKnowing(authors,rating,startedAt,follow->{String scope=follow.optString("source");return scope.isBlank()?selected:Set.of(scope);},follow->{String scope=follow.optString("source");return scope.isBlank()?configured:Set.of(scope);},known);
     }
     synchronized void recordFollowingSuccess(FollowingOrder.NewSnapshot snapshot,String source,List<Post> posts){
-        JSONObject follow=follows.get(snapshot.key);if(follow!=null&&FollowingOrder.recordSuccess(follow,snapshot,source,posts))persist();
+        JSONObject follow=follows.get(snapshot.key);if(follow!=null&&FollowingOrder.recordSuccess(follow,snapshot,source,posts))persistCache();
     }
     synchronized boolean knownForFollowing(Post post){Set<String> identities=FollowingOrder.knownTokens(post);return !Collections.disjoint(identities,viewedIdentities)||!Collections.disjoint(identities,likedTokens)||!Collections.disjoint(identities,bookmarkTokens);}
     synchronized Set<String> unread(List<Post> posts,String tag,String source){
@@ -300,13 +315,14 @@ final class Store implements SankakuApi.Session {
                 File staging=new File(context.getFilesDir(),"catalog-import-staged.json");
                 try(FileOutputStream stream=new FileOutputStream(staging)){ProfileTransfer.writeJson(disk,stream);stream.getFD().sync();}
                 synchronized(this){if(profileRevision!=expected){staging.delete();continue;}}
-                File original=file.getBaseFile();
+                File original=file.getBaseFile(),backup=null;
                 if(original.exists()){
-                    File backup=new File(context.getFilesDir(),"catalog-before-import-"+System.currentTimeMillis()+".json");
+                    backup=new File(context.getFilesDir(),"catalog-before-import-"+System.currentTimeMillis()+".json");
                     try(InputStream in=new FileInputStream(original);FileOutputStream out=new FileOutputStream(backup)){byte[] bytes=new byte[8192];int count;while((count=in.read(bytes))!=-1)out.write(bytes,0,count);out.getFD().sync();}
                 }
                 synchronized(this){
-                    if(profileRevision!=expected){staging.delete();continue;}
+                    // The profile moved on meanwhile: nothing was imported, so this copy is no backup of anything.
+                    if(profileRevision!=expected){staging.delete();if(backup!=null)backup.delete();continue;}
                     Map<String,?> before=prefs.getAll();Set<String> changed=new LinkedHashSet<>();
                     try{
                         if(applySettings){JSONObject imported=merged.mobile.optJSONObject("preferences");SharedPreferences.Editor edit=prefs.edit();
@@ -320,18 +336,25 @@ final class Store implements SankakuApi.Session {
                     bookmarks=prepared.bookmarks;likes=prepared.likes;history=prepared.history;follows=prepared.follows;viewedIdentities=prepared.viewed;
                     bookmarkIndex=prepared.bookmarkIndex;likedIndex=prepared.likedIndex;bookmarkTokens=bookmarkIndex.tokens();likedTokens=likedIndex.tokens();recommendationTags=prepared.choices;favoriteTags=prepared.favorites;hiddenAuthors=prepared.hidden;exposureGroups=prepared.exposures;
                     if(document.optJSONArray("likes")!=null&&document.optJSONArray("likes").length()>0)likedMetadataChanged();
-                    visibilityRevision++;profileRevision++;warning="";dirty=false;return merged;
+                    bookmarksRevision++;visibilityRevision++;profileRevision++;warning="";dirty=urgent=false;writeFailures=0;saveFailure=false;
                 }
+                pruneBackups(context.getFilesDir());return merged;
             }
             throw new IOException("Профиль обновлялся во время импорта. Данные сохранены; повторите импорт.");
         }).get();}catch(ExecutionException error){Throwable cause=error.getCause();if(cause instanceof Exception)throw (Exception)cause;throw new IOException("Не удалось объединить профиль",cause);}
+    }
+    private static final java.util.regex.Pattern BACKUP=java.util.regex.Pattern.compile("catalog-before-import-([0-9]{1,18})\\.json");
+    /** Called once the imported profile is safely in place. */
+    static void pruneBackups(File directory){
+        TreeMap<Long,File> copies=new TreeMap<>(Comparator.reverseOrder());File[] files=directory.listFiles();if(files==null)return;for(File candidate:files){java.util.regex.Matcher name=BACKUP.matcher(candidate.getName());if(name.matches())copies.put(Long.parseLong(name.group(1)),candidate);}
+        int kept=0;for(File copy:copies.values())if(++kept>3&&!copy.delete())Log.w("ArtCatalog","Old profile copy could not be deleted: "+copy.getName());
     }
     private final class PreparedImport {
         final LinkedHashMap<String,Post> bookmarks=new LinkedHashMap<>(),likes=new LinkedHashMap<>(),history=new LinkedHashMap<>();final LinkedHashMap<String,JSONObject> follows=new LinkedHashMap<>();
         final Set<String> viewed=new LinkedHashSet<>();final SavedIdentityIndex bookmarkIndex=new SavedIdentityIndex(),likedIndex=new SavedIdentityIndex();final LinkedHashMap<String,String> choices=new LinkedHashMap<>();final LinkedHashSet<String> favorites=new LinkedHashSet<>(),hidden=new LinkedHashSet<>();List<List<String>> exposures=new ArrayList<>();
         PreparedImport(JSONObject root){
             readPosts(root.optJSONArray("bookmarks"),bookmarks);readPosts(root.optJSONArray("likes"),likes);readPosts(root.optJSONArray("history"),history);
-            JSONArray values=root.optJSONArray("viewedIdentities");if(values!=null)for(int i=0;i<values.length();i++)viewed.add(values.optString(i));for(Post post:history.values())viewed.addAll(WorkGrouping.viewedTokens(post));while(history.size()>200)history.remove(history.keySet().iterator().next());
+            JSONArray values=root.optJSONArray("viewedIdentities");if(values!=null)for(int i=0;i<values.length();i++)viewed.add(values.optString(i));for(Post post:history.values())viewed.addAll(WorkGrouping.viewedTokens(post));while(history.size()>ProfileTransfer.HISTORY)history.remove(history.keySet().iterator().next());
             bookmarkIndex.reset(bookmarks.values());likedIndex.reset(likes.values());
             JSONArray authors=root.optJSONArray("follows");if(authors!=null)for(int i=0;i<authors.length();i++){JSONObject f=authors.optJSONObject(i);if(f!=null)follows.put(f.optString("key"),f);}
             JSONObject tags=root.optJSONObject("recommendationTags");if(tags!=null)for(Iterator<String> keys=tags.keys();keys.hasNext();){String key=keys.next();choices.put(key,tags.optString(key));}
@@ -340,14 +363,21 @@ final class Store implements SankakuApi.Session {
             JSONArray groups=root.optJSONArray("recommendationExposureGroups");if(groups!=null)for(int i=0;i<groups.length();i++){JSONArray group=groups.optJSONArray(i);if(group==null)continue;List<String> keys=new ArrayList<>();for(int j=0;j<group.length();j++)keys.add(group.optString(j));exposures=ExposureHistory.append(exposures,keys);}
         }
     }
+    private static final long SAVE_DELAY=200,CACHE_DELAY=30000;private boolean urgent;
     private synchronized void persist(){
         profileRevision++;
         // A damaged profile is preserved until the user explicitly imports a replacement.
         if(!warning.isBlank())return;
-        dirty=true;if(writing)return;writing=true;
         // Opening a work mutates tabs, history and follow-seen state together. Prepare
         // one large snapshot after that short burst, rather than competing with rendering.
-        scheduleProfileWrite(200);
+        // A save that is already queued without being urgent belongs to the cache or was overtaken by an import.
+        boolean early=!urgent&&writing&&!snapshotWriting&&writeFailures==0;dirty=urgent=true;
+        if(early){if(pendingWrite!=null)pendingWrite.cancel(false);scheduleProfileWrite(SAVE_DELAY);}else if(!writing){writing=true;scheduleProfileWrite(SAVE_DELAY);}
+    }
+    /** Loaded pages, shown recommendations and refreshed metadata can be fetched again. They wait for the next real change, a long pause or leaving the app instead of rewriting the profile for every answer. */
+    private synchronized void persistCache(){
+        profileRevision++;if(!warning.isBlank())return;
+        dirty=true;if(writing)return;writing=true;scheduleProfileWrite(CACHE_DELAY);
     }
     private void scheduleProfileWrite(long delay){long ticket=++writeTicket;pendingWrite=writes.schedule(()->flushProfileWrite(ticket),delay,TimeUnit.MILLISECONDS);}
     /** Bring a pending save forward on backgrounding without blocking Android's UI thread. */
@@ -358,15 +388,28 @@ final class Store implements SankakuApi.Session {
         if(pendingWrite!=null)pendingWrite.cancel(false);
         writing=true;scheduleProfileWrite(0);
     }
+    private int writeFailures;private boolean saveFailure;private Runnable saveFailureListener;
+    /** Called on the writer thread when saving starts to fail; the screen that can show it asks takeSaveFailure(). */
+    synchronized void onSaveFailure(Runnable listener){saveFailureListener=listener;}
+    synchronized boolean takeSaveFailure(){boolean unseen=saveFailure;saveFailure=false;return unseen;}
+    private static long retryDelay(int failures){return Math.min(300000,2000L<<Math.min(failures-1,16));}
     private void flushProfileWrite(long ticket){
-        synchronized(this){if(ticket!=writeTicket)return;pendingWrite=null;if(!dirty){writing=false;return;}dirty=false;snapshotWriting=true;}
+        boolean wasUrgent;synchronized(this){if(ticket!=writeTicket)return;pendingWrite=null;if(!dirty){writing=false;return;}wasUrgent=urgent;dirty=urgent=false;snapshotWriting=true;}
+        Throwable failure=null;
         try{
             JSONObject snapshotObject=export();List<Post> cached,opened;Set<String> pinnedKeys;String preview;
             synchronized(this){cached=new ArrayList<>(catalogue.values());opened=new ArrayList<>(openWorks.values());pinnedKeys=new LinkedHashSet<>(pinned);preview=previewKey;}
             try{snapshotObject.put("catalogueCache",array(cached)).put("openWorks",array(opened)).put("pinnedWorks",new JSONArray(pinnedKeys)).put("previewKey",preview);}catch(JSONException ignored){}FileOutputStream stream=null;
             try{stream=file.startWrite();ProfileTransfer.writeJson(snapshotObject,stream);file.finishWrite(stream);}
-            catch(IOException e){if(stream!=null)file.failWrite(stream);Log.e("ArtCatalog","Profile write failed",e);}
-        }finally{synchronized(this){snapshotWriting=false;if(dirty){long delay=flushNextImmediately?0:200;flushNextImmediately=false;scheduleProfileWrite(delay);}else{writing=false;flushNextImmediately=false;}}}
+            catch(Throwable e){if(stream!=null)file.failWrite(stream);throw e;}
+        }catch(Throwable e){failure=e;Log.e("ArtCatalog","Profile write failed",e);}
+        finally{
+            Runnable notice=null;synchronized(this){
+                // Nothing reached the disk: the profile is unsaved again, and full storage is not asked every 200 ms.
+                snapshotWriting=false;if(failure==null){writeFailures=0;saveFailure=false;}else{dirty=true;urgent|=wasUrgent;if(++writeFailures==1){saveFailure=true;notice=saveFailureListener;}}
+                if(dirty){long delay=failure!=null?retryDelay(writeFailures):flushNextImmediately?0:urgent?SAVE_DELAY:CACHE_DELAY;flushNextImmediately=false;scheduleProfileWrite(delay);}else{writing=false;flushNextImmediately=false;}
+            }if(notice!=null)notice.run();
+        }
     }
     String credential(String source,String key) throws Exception {
         String encoded=prefs.getString(source+"."+key,"");if(encoded.isBlank())return "";

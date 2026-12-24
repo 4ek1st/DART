@@ -35,7 +35,7 @@ final class ImageLoader {
     private final ConcurrentHashMap<String,Long> failures=new ConcurrentHashMap<>();
     private Runnable readyListener;private boolean readyScheduled;
     private final Handler main=new Handler(Looper.getMainLooper());
-    private final File directory;private volatile long lastTrim;private volatile boolean closed;
+    private final File directory;private final Object trimLock=new Object();private long lastTrim;private volatile boolean closed;
     static final class Ticket {String key,url,identity;int edge,priority;Runnable loaded,whenAdmitted;java.util.function.Consumer<Boolean> settled;Request request;WeakReference<ImageView> view;volatile boolean canceled,failed,completed;volatile Ticket preview;final AtomicBoolean fullQueued=new AtomicBoolean();boolean done;}
     static String mediaKey(String url,int edge){return CatalogLogic.mediaCacheKey(url)+":"+edge;}
     static String failureKey(String url,int edge){return url+":"+edge;}
@@ -78,7 +78,7 @@ final class ImageLoader {
     }
     void setReadyListener(Runnable listener){readyListener=listener;}
     private LruCache<String,Bitmap> cache(int edge){return edge<=720?memory:fullMemory;}
-    boolean failed(String url,int edge){Long failed=failures.get(failureKey(url,edge));return failed!=null&&SystemClock.elapsedRealtime()-failed<60000;}
+    boolean failed(String url,int edge){if(failures.isEmpty())return false;Long failed=failures.get(failureKey(url,edge));return failed!=null&&SystemClock.elapsedRealtime()-failed<60000;}
     boolean prepared(String url,int edge){return !CatalogLogic.isMediaUrl(url)||cache(edge).get(mediaKey(url,edge))!=null||failed(url,edge);}
     boolean hasBitmap(String url,int edge){return cache(edge).get(mediaKey(url,edge))!=null;}
     void bind(ImageView view,String url,int edge){bind(view,url,edge,null);}
@@ -144,22 +144,23 @@ final class ImageLoader {
     void recycle(ImageView view){Object tag=view.getTag();cancel(view);view.setTag(tag);}
     void restore(ImageView view){Object tag=view.getTag();if(tag instanceof Ticket&&(((Ticket)tag).canceled||view.getDrawable()==null)){Ticket t=(Ticket)tag;bind(view,t.url,t.edge,t.priority,t.loaded);}}
     private void download(String url,File target,long token,IntSupplier priority,Runnable admitted) throws Exception {
-        HttpURLConnection connection=null;File part=new File(target.getPath()+"."+token+".part");
+        File part=new File(target.getPath()+"."+token+".part");
         try(CatalogTransport.Capacity.Permit permit=CatalogTransport.CAPACITY.acquire(priority)){
         admitted.run();
-        try{for(int redirects=0;redirects<4;redirects++){
-            if(!CatalogLogic.isMediaUrl(url))throw new IOException("Unsupported image host");connection=connections.open(url);connection.setRequestProperty("Accept-Encoding","identity");connection.setRequestProperty("Referer",CatalogLogic.mediaReferer(url));
-            int code=connection.getResponseCode();if(code>=300&&code<400){url=new URL(new URL(url),connection.getHeaderField("Location")).toString();connection.disconnect();CatalogClient.NetworkTask.detach(connection);connection=null;continue;}if(code!=200)throw new IOException("Image unavailable");
+        HttpURLConnection connection=MediaTransfer.open(connections,url);
+        try{
             try(InputStream in=connection.getInputStream();OutputStream out=new FileOutputStream(part)){byte[] buffer=new byte[32768];int count,total=0;while((count=in.read(buffer))!=-1){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();total+=count;if(total>40*1024*1024)throw new IOException("Image too large");out.write(buffer,0,count);}}
-            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();if(!target.exists()&&!part.renameTo(target))throw new IOException("Cache write failed");target.setLastModified(System.currentTimeMillis());return;
-        }throw new IOException("Too many redirects");}finally{if(connection!=null){connection.disconnect();CatalogClient.NetworkTask.detach(connection);}if(part.exists())part.delete();}
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();if(!target.exists()&&!part.renameTo(target))throw new IOException("Cache write failed");target.setLastModified(System.currentTimeMillis());
+        }finally{MediaTransfer.close(connection);if(part.exists())part.delete();}
         }
     }
+    /** The downloaded original, or null while it is missing. Reads the disk: call it from a worker. */
+    File original(String url){try{File file=new File(directory,hash(CatalogLogic.mediaCacheKey(url)));return file.exists()?file:null;}catch(Exception unavailable){return null;}}
     private Bitmap decode(File file,int edge){
         BitmapFactory.Options bounds=new BitmapFactory.Options();bounds.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),bounds);
         if(bounds.outWidth<=0||bounds.outHeight<=0){file.delete();return null;}
-        BitmapFactory.Options options=new BitmapFactory.Options();options.inSampleSize=1;
-        while(Math.max(bounds.outWidth,bounds.outHeight)/(options.inSampleSize*2)>=edge||(long)bounds.outWidth*bounds.outHeight/options.inSampleSize/options.inSampleSize>4200000)options.inSampleSize*=2;
+        edge=ImageViewport.longestSide(bounds.outWidth,bounds.outHeight,edge);BitmapFactory.Options options=new BitmapFactory.Options();options.inSampleSize=1;
+        while(Math.max(bounds.outWidth,bounds.outHeight)/(options.inSampleSize*2)>=edge||(long)bounds.outWidth*bounds.outHeight/options.inSampleSize/options.inSampleSize>ImageViewport.PIXELS)options.inSampleSize*=2;
         options.inPreferredConfig=Bitmap.Config.ARGB_8888;
         try{Bitmap bitmap=BitmapFactory.decodeFile(file.getPath(),options);if(bitmap==null){file.delete();return null;}
             double scale=Math.min(1.0,edge/(double)Math.max(bitmap.getWidth(),bitmap.getHeight()));
@@ -167,7 +168,9 @@ final class ImageLoader {
             if(scale<1){Bitmap resized=Bitmap.createScaledBitmap(bitmap,Math.max(1,(int)(bitmap.getWidth()*scale)),Math.max(1,(int)(bitmap.getHeight()*scale)),true);if(resized!=bitmap)bitmap.recycle();bitmap=resized;}return bitmap;
         }catch(OutOfMemoryError exhausted){memory.evictAll();fullMemory.evictAll();options.inSampleSize*=2;try{return BitmapFactory.decodeFile(file.getPath(),options);}catch(OutOfMemoryError ignored){return null;}}
     }
-    private synchronized void trimDisk(){long now=System.currentTimeMillis();if(now-lastTrim<60000)return;lastTrim=now;File[] files=directory.listFiles((dir,name)->!name.endsWith(".part"));if(files==null)return;long size=0;for(File f:files)size+=f.length();if(size<=160L*1024*1024)return;Arrays.sort(files,Comparator.comparingLong(File::lastModified));for(File f:files){if(size<=130L*1024*1024)break;long bytes=f.length();if(f.delete())size-=bytes;}}
+    private static final class CachedFile {final File file;final long bytes;long modified;CachedFile(File file){this.file=file;bytes=file.length();}}
+    /** Has its own lock: listing and deleting thousands of files must not hold the one every card needs in enqueue(). */
+    private void trimDisk(){synchronized(trimLock){long now=System.currentTimeMillis();if(now-lastTrim<60000)return;lastTrim=now;File[] files=directory.listFiles((dir,name)->!name.endsWith(".part"));if(files==null)return;long size=0;List<CachedFile> cached=new ArrayList<>(files.length);for(File f:files){CachedFile entry=new CachedFile(f);cached.add(entry);size+=entry.bytes;}if(size<=160L*1024*1024)return;for(CachedFile entry:cached)entry.modified=entry.file.lastModified();cached.sort(Comparator.comparingLong(entry->entry.modified));for(CachedFile entry:cached){if(size<=130L*1024*1024)break;if(entry.file.delete())size-=entry.bytes;}}}
     private String hash(String text) throws Exception {byte[] bytes=MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(byte b:bytes)s.append(String.format(Locale.ROOT,"%02x",b));return s.toString();}
     void clearMemory(){memory.evictAll();fullMemory.evictAll();}
     static String visualHash(Bitmap bitmap){Bitmap small=Bitmap.createScaledBitmap(bitmap,9,8,true);StringBuilder hash=new StringBuilder();for(int row=0;row<8;row++)for(int col=0;col<8;col+=4){int nibble=0;for(int bit=0;bit<4;bit++){int left=small.getPixel(col+bit,row),right=small.getPixel(col+bit+1,row);double a=.299*Color.red(left)+.587*Color.green(left)+.114*Color.blue(left),b=.299*Color.red(right)+.587*Color.green(right)+.114*Color.blue(right);nibble=nibble*2+(b>a?1:0);}hash.append(Integer.toHexString(nibble));}if(small!=bitmap)small.recycle();return hash.toString();}

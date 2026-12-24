@@ -84,11 +84,25 @@ final class FollowingOrder {
         return snapshots(follows,rating,startedAt,sources,sources,known);
     }
     static Map<String,NewSnapshot> snapshots(Collection<JSONObject> follows,String rating,long startedAt,Function<JSONObject,Set<String>> sources,Function<JSONObject,Set<String>> completionSources,Set<String> known){
-        Set<String> frozenKnown=Set.copyOf(known);Map<String,NewSnapshot> snapshots=new LinkedHashMap<>();
-        for(JSONObject follow:follows){NewSnapshot snapshot=snapshotWithKnown(follow,rating,startedAt,sources.apply(follow),completionSources.apply(follow),frozenKnown);snapshots.put(snapshot.key,snapshot);}return Collections.unmodifiableMap(snapshots);
+        return snapshotsKnowing(follows,rating,startedAt,sources,completionSources,Set.copyOf(known));
     }
+    /** The caller hands over a set that never changes again; it is shared, not copied. */
+    static Map<String,NewSnapshot> snapshotsKnowing(Collection<JSONObject> follows,String rating,long startedAt,Function<JSONObject,Set<String>> sources,Function<JSONObject,Set<String>> completionSources,Set<String> known){
+        Map<String,NewSnapshot> snapshots=new LinkedHashMap<>();
+        for(JSONObject follow:follows){NewSnapshot snapshot=snapshotWithKnown(follow,rating,startedAt,sources.apply(follow),completionSources.apply(follow),known);snapshots.put(snapshot.key,snapshot);}return Collections.unmodifiableMap(snapshots);
+    }
+    private static String selected(String rating){return Set.of("general","explicit","all").contains(rating)?rating:"all";}
+    /** The fields a snapshot reads, detached from the live record so that the calculation needs no lock. */
+    static JSONObject captured(JSONObject follow,String rating){
+        try{
+            JSONObject copy=new JSONObject();for(String field:List.of("key","tag","source","followedAt"))if(follow.has(field))copy.put(field,follow.get(field));
+            for(String field:List.of("seenAt","seenAtSources")){JSONObject value=follow.optJSONObject(field);if(value!=null)copy.put(field,ProfileTransfer.copy(value));}
+            copy.put("seen",detached(follow.optJSONArray("seen")));JSONObject seenKeys=follow.optJSONObject("seenKeys");if(seenKeys!=null)copy.put("seenKeys",new JSONObject().put(selected(rating),detached(seenKeys.optJSONArray(selected(rating)))));return copy;
+        }catch(JSONException invalid){throw new IllegalStateException(invalid);}
+    }
+    private static JSONArray detached(JSONArray source){JSONArray copy=new JSONArray();if(source!=null)for(int i=0;i<source.length();i++)copy.put(source.opt(i));return copy;}
     private static NewSnapshot snapshotWithKnown(JSONObject follow,String rating,long startedAt,Set<String> sources,Set<String> completionSources,Set<String> known){
-        String selected=Set.of("general","explicit","all").contains(rating)?rating:"all";String followedAt=follow.optString("followedAt");
+        String selected=selected(rating);String followedAt=follow.optString("followedAt");
         long cutoff=Curation.published(followedAt);JSONObject seenAt=follow.optJSONObject("seenAt");long previous=seenAt==null?-1:Curation.published(seenAt.optString(selected));if(previous>0)cutoff=previous;if(cutoff<=0)cutoff=startedAt;
         Set<String> expected=new LinkedHashSet<>();for(String source:sources)if(SOURCES.contains(source))expected.add(source);
         Set<String> completion=new LinkedHashSet<>();for(String source:completionSources)if(SOURCES.contains(source))completion.add(source);completion.addAll(expected);

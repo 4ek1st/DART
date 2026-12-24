@@ -137,7 +137,7 @@ public final class CatalogLogic {
     public static List<String> excludedTags(String raw){LinkedHashSet<String> result=new LinkedHashSet<>();for(String tag:raw.split(",")){String clean=normalizeTag(tag);if(!clean.isBlank()&&clean.length()<=100&&result.size()<1000)result.add(clean);}return new ArrayList<>(result);}
     private static final Set<String> GENERATED=Set.of("ai generated","ai created","ai art","ai artwork","ai image","ai illustration","stable diffusion","nai diffusion","novelai","midjourney","dall e","dall e 2","dall e 3","comfyui","automatic1111","thisanimedoesnotexist","generated with ai","made with ai");
     private static final Set<String> ASSISTED=Set.of("ai assisted","ai aided","ai enhanced");
-    private static boolean marker(String tag,Set<String> markers){for(String m:markers)if(tag.equals(m)||tag.startsWith(m+" "))return true;return false;}
+    private static boolean marker(String tag,Set<String> markers){for(String m:markers)if(tag.startsWith(m)&&(tag.length()==m.length()||tag.charAt(m.length())==' '))return true;return false;}
     private static final Set<String> FURRY=Set.of(
         "furry","anthro","anthropomorphic","furrification","furry character","furry female","furry male","furry boy","furry girl","furry futa",
         "furry intersex","furry only","furry female only","furry male only","furry with furry","furry with non furry","furry with nonfurry","furry and animal",
@@ -147,15 +147,21 @@ public final class CatalogLogic {
         "smaller anthro","male penetrating anthro","female on anthro","obese anthro","clothed anthro","humanoid on anthro","submissive anthro",
         "dominant anthro","feral penetrating anthro","pregnant anthro","bottomless anthro","slightly chubby anthro","human to anthro","topless anthro","younger anthro");
     public static boolean hidden(Post p,String aiMode,Collection<String> excluded){return hidden(p,aiMode,excluded,false);}
-    public static boolean hidden(Post p,String aiMode,Collection<String> excluded,boolean hideFurry){
-        if(aiMode.equals("all")&&excluded.isEmpty()&&!hideFurry)return false;
-        Set<String> blocked=excluded instanceof Set?(Set<String>)excluded:new HashSet<>(excluded);
-        boolean furryAlias=blocked.contains("furry")||blocked.contains("anthro")||blocked.contains("anthropomorphic");
-        for(String raw:p.tags){String tag=normalizeTag(raw);
-            if(blocked.contains(tag)||(hideFurry||furryAlias)&&FURRY.contains(tag)||
-                !aiMode.equals("all")&&marker(tag,GENERATED)||aiMode.equals("generated-and-assisted")&&marker(tag,ASSISTED))return true;
+    public static boolean hidden(Post p,String aiMode,Collection<String> excluded,boolean hideFurry){return new ContentFilter(aiMode,excluded,hideFurry).hides(p);}
+    /** One choice of content settings. Verdicts belong to a tag, never to a work, so changed tags are judged at once and changed settings need a new filter. */
+    static final class ContentFilter {
+        private static final int REMEMBERED=65536;
+        private final String aiMode;private final Set<String> blocked;private final boolean furry,off;private final java.util.concurrent.ConcurrentHashMap<String,Boolean> verdicts=new java.util.concurrent.ConcurrentHashMap<>();
+        ContentFilter(String aiMode,Collection<String> excluded,boolean hideFurry){
+            this.aiMode=aiMode;off=aiMode.equals("all")&&excluded.isEmpty()&&!hideFurry;blocked=excluded instanceof Set?(Set<String>)excluded:new HashSet<>(excluded);
+            furry=hideFurry||blocked.contains("furry")||blocked.contains("anthro")||blocked.contains("anthropomorphic");
         }
-        return false;
+        private boolean blocks(String tag){return blocked.contains(tag)||furry&&FURRY.contains(tag)||!aiMode.equals("all")&&marker(tag,GENERATED)||aiMode.equals("generated-and-assisted")&&marker(tag,ASSISTED);}
+        boolean hides(Post p){
+            if(off)return false;
+            for(String raw:p.tags){Boolean verdict=verdicts.get(raw);if(verdict==null){verdict=blocks(normalizeTag(raw));if(verdicts.size()>=REMEMBERED)verdicts.clear();verdicts.put(raw,verdict);}if(verdict)return true;}
+            return false;
+        }
     }
     public static String tagKind(Post p,String tag){String normalized=normalizeTag(tag);if(!normalized.equals("original character"))for(String character:p.characterTags)if(normalizeTag(character).equals(normalized))return "character";for(String copyright:p.copyrightTags)if(normalizeTag(copyright).equals(normalized))return "copyright";return normalized.equals("original")?"original":"";}
     public static List<String> artworkTags(Post p){List<String> sorted=union(union(p.tags,p.characterTags),p.copyrightTags);Set<String> characters=new HashSet<>(),copyrights=new HashSet<>();for(String tag:p.characterTags)characters.add(normalizeTag(tag));for(String tag:p.copyrightTags)copyrights.add(normalizeTag(tag));Map<String,Integer> kinds=new HashMap<>();for(String tag:sorted){String normal=normalizeTag(tag);kinds.put(tag,!normal.equals("original character")&&characters.contains(normal)?0:copyrights.contains(normal)?1:normal.equals("original")?2:3);}sorted.sort(Comparator.comparingInt(kinds::get));return sorted;}

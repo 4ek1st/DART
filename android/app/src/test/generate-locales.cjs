@@ -404,8 +404,25 @@ const settingsMessages=[
   ["Manage creators hidden from your feeds","Управление авторами, скрытыми из лент","In deinen Feeds verborgene Urheber verwalten"],
   ["API key","Ключ API","API-Schlüssel"],
 ];
+const reliabilityMessages=[
+  ["The source is not responding. Check your connection and refresh.","Источник не отвечает. Проверьте подключение и обновите ленту.","Die Quelle antwortet nicht. Prüfe die Verbindung und aktualisiere den Feed."],
+  ["The source temporarily limited requests. We will retry later.","Источник временно ограничил запросы. Повторим позже.","Die Quelle hat Anfragen vorübergehend begrenzt. Wir versuchen es später erneut."],
+  ["The file format cannot hold everything, so the file differs from your profile. Nothing changed on this phone.","Формат файла вмещает не всё, поэтому файл отличается от профиля. На телефоне ничего не изменилось.","Das Dateiformat fasst nicht alles, daher weicht die Datei vom Profil ab. Auf diesem Smartphone wurde nichts geändert."],
+  ["Long titles shortened:","Сокращены длинные названия:","Lange Titel gekürzt:"],
+  ["Hidden creators:","Скрытые авторы:","Verborgene Urheber:"],
+  ["Left out","Не вошло","Nicht enthalten"],
+  ["Oldest viewed marks:","Самые старые отметки просмотра:","Älteste Gesehen-Markierungen:"],
+  ["Not added, limit reached","Не добавлено, достигнут предел","Nicht hinzugefügt, Grenze erreicht"],
+  ["You can save up to 100 favorite tags","Можно сохранить до 100 избранных тегов","Du kannst bis zu 100 Lieblings-Tags speichern"],
+  ["You can hide up to 500 creators. Show one of the hidden ones first.","Можно скрыть до 500 авторов. Сначала покажите кого-нибудь из скрытых.","Du kannst bis zu 500 Urheber verbergen. Zeige zuerst einen der verborgenen wieder an."],
+  ["Profile not saved","Профиль не сохранён","Profil nicht gespeichert"],
+  ["Your latest likes, bookmarks and views are only in memory and will be lost if the app closes. The phone has probably run out of storage: free some space and DART will save again by itself.","Последние лайки, закладки и просмотры пока только в памяти и пропадут, если приложение закроется. Обычно на телефоне закончилось место: освободите его, и DART сам повторит сохранение.","Deine letzten Likes, Lesezeichen und Aufrufe sind nur im Arbeitsspeicher und gehen verloren, wenn die App geschlossen wird. Wahrscheinlich ist der Speicher des Smartphones voll: Gib Platz frei, dann speichert DART von selbst erneut."],
+  ["The download was interrupted. Please try again.","Загрузка прервалась. Попробуйте ещё раз.","Der Download wurde unterbrochen. Bitte versuche es erneut."],
+  ["An incomplete file is left in the chosen folder. Please delete it yourself.","Неполный файл остался в выбранной папке. Удалите его вручную.","Im gewählten Ordner ist eine unvollständige Datei geblieben. Bitte lösche sie selbst."],
+  ["Could not open the chosen file","Не удалось открыть выбранный файл","Die gewählte Datei konnte nicht geöffnet werden"],
+];
 const exactRows=new Set(rows.map(row=>JSON.stringify(row)));
-for(const row of [...nativeAliases,...settingsMessages]){
+for(const row of [...nativeAliases,...settingsMessages,...reliabilityMessages]){
   const key=JSON.stringify(row);if(exactRows.has(key))continue;
   rows.push(row);exactRows.add(key);
 }

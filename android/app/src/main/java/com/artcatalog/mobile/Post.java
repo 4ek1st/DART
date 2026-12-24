@@ -18,7 +18,13 @@ public final class Post {
     public List<String> characterTags=new ArrayList<>(),copyrightTags=new ArrayList<>(),artistTags=new ArrayList<>(),memberKeys=new ArrayList<>(),media=new ArrayList<>();
     public List<String> identityKeys=new ArrayList<>(),uploaderKeys=new ArrayList<>();public JSONArray visualSamples=new JSONArray(),imageRecords=new JSONArray();
     public String key(){return source+":"+id;}
-    public boolean isVideo(){return image.toLowerCase(Locale.ROOT).matches(".*\\.(mp4|webm|m4v)(\\?.*)?$");}
+    private static final java.util.regex.Pattern VIDEO=java.util.regex.Pattern.compile(".*\\.(mp4|webm|m4v)(\\?.*)?$");
+    /** What the current addresses say. A renewed or replaced address is read again; whether it failed to load is never remembered here. */
+    private static final class Addresses {final String image,preview;final boolean video,usable;Addresses(String image,String preview){this.image=image;this.preview=preview;video=VIDEO.matcher(image.toLowerCase(Locale.ROOT)).matches();usable=CatalogLogic.isMediaUrl(preview);}}
+    private Addresses addresses;
+    private Addresses addresses(){Addresses known=addresses;if(known==null||!known.image.equals(image)||!known.preview.equals(preview))addresses=known=new Addresses(image,preview);return known;}
+    public boolean isVideo(){return addresses().video;}
+    boolean previewUsable(){return addresses().usable;}
     /** The existing persistence round-trip values, without allocating a JSON tree for every field. */
     Post copy(){return copy(true);}
     private Post copy(boolean includeMembers){

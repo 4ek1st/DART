@@ -15,9 +15,9 @@ final class FeedPresentation {
     private long sequence;
     void reset(){aliases.clear();current.clear();sequence=0;}
     void update(List<Post> posts,Function<Post,String> preview,Predicate<String> failed){
-        Map<String,Card> next=new HashMap<>();Set<String> used=new HashSet<>();current.clear();
+        Map<String,Card> next=new HashMap<>(posts.size()*2);Set<String> used=new HashSet<>(posts.size()*2);current.clear();
         for(Post post:posts){
-            Card card=null;for(String key:FeedSession.keys(post)){Card existing=aliases.get(key);if(existing!=null&&(card==null||existing.order<card.order))card=existing;}
+            Card card=null;Set<String> keys=FeedSession.keys(post);for(String key:keys){Card existing=aliases.get(key);if(existing!=null&&(card==null||existing.order<card.order))card=existing;}
             String candidate=preview.apply(post);if(candidate==null)candidate="";
             if(card==null||used.contains(card.key)){
                 String key=post.key();long order=sequence++;if(used.contains(key))key+="@slot:"+order;
@@ -25,11 +25,11 @@ final class FeedPresentation {
             }else if(card.preview.isBlank()||failed.test(card.preview)||sameMedia(card.preview,candidate)){
                 if(!candidate.isBlank())card.preview=candidate;
             }
-            used.add(card.key);current.put(post,card);for(String key:FeedSession.keys(post))next.putIfAbsent(key,card);
+            used.add(card.key);current.put(post,card);for(String key:keys)next.putIfAbsent(key,card);
         }
         aliases=next;
     }
-    private static boolean sameMedia(String first,String second){return !first.isBlank()&&!second.isBlank()&&CatalogLogic.mediaCacheKey(first).equals(CatalogLogic.mediaCacheKey(second));}
+    private static boolean sameMedia(String first,String second){return first.equals(second)||!first.isBlank()&&!second.isBlank()&&CatalogLogic.mediaCacheKey(first).equals(CatalogLogic.mediaCacheKey(second));}
     String key(Post post){Card card=current.get(post);return card==null?post.key():card.key;}
     String preview(Post post){Card card=current.get(post);return card==null?post.preview:card.preview;}
     int size(){return current.size();}

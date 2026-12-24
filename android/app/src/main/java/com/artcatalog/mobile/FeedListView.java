@@ -115,6 +115,10 @@ final class FeedListView extends RecyclerView {
                 else if(newBody<oldBody)notifyItemRangeRemoved(newBody,oldBody-newBody);
                 post(FeedListView.this::dispatchScroll);return;
             }
+            // One new work moves every pair of a saved list. Comparing thousands of moved rows costs more than binding the few visible ones again.
+            if(FeedViewport.changedSpan(oldBody,newBody,(i,j)->{Entry old=before.get(i),next=after.get(j);return old.id==next.id&&old.type==next.type&&Objects.equals(old.content,next.content);})>200){
+                rows=after;notifyDataSetChanged();if(anchor!=null)layout.scrollToPositionWithOffset(anchor.position,anchor.top);post(FeedListView.this::dispatchScroll);return;
+            }
             DiffUtil.DiffResult diff=DiffUtil.calculateDiff(new DiffUtil.Callback(){
                 public int getOldListSize(){return before.size();}public int getNewListSize(){return after.size();}
                 public boolean areItemsTheSame(int old,int next){Entry a=before.get(old),b=after.get(next);return a.id==b.id&&a.type==b.type;}
