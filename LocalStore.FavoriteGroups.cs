@@ -81,7 +81,7 @@ internal sealed partial class LocalStore
         {
             using var fileLock = AcquireFileLock(Path.Combine(directory, "favorite-artworks.lock"));
             // Writes fail closed on damaged state; never replace the only good backup.
-            if (!File.Exists(FavoriteGroupsFile) && File.Exists(FavoriteGroupsFile + ".bak"))
+            if (!DurableFile.Exists(FavoriteGroupsFile) && File.Exists(FavoriteGroupsFile + ".bak"))
                 throw new IOException("Favorite groups need recovery.");
             var document = ReadFavoriteGroups(FavoriteGroupsFile);
             if (ungroupId is not null)

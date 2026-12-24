@@ -86,10 +86,10 @@ internal sealed class Rule34RequestClient
             string body;
             try
             {
-                lock (sync) ThrowIfBlocked();
+                EnsureOpen();
                 while (nextRequest - now() is var delay && delay > TimeSpan.Zero)
                     await Task.Delay(delay, token);
-                lock (sync) ThrowIfBlocked();
+                EnsureOpen();
                 token.ThrowIfCancellationRequested();
                 nextRequest = now() + interval;
                 using var request = new HttpRequestMessage(HttpMethod.Get, uri);
@@ -186,6 +186,11 @@ internal sealed class Rule34RequestClient
             return new Rule34RequestException(blockedMessage, blockedUntil);
         }
     }
+
+    // Keep this lock out of RunAsync. The compiler can share one slot between an
+    // inline lock and that method's exception filters; throwing inside the lock
+    // then skips its release, and every later Rule34 caller waits forever.
+    private void EnsureOpen() { lock (sync) ThrowIfBlocked(); }
 
     private void ThrowIfBlocked()
     {

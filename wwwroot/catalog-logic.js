@@ -14,6 +14,8 @@
   const sampleFields = [...attributionFields, 'visualSamples', 'visualHash', 'visualPHash',
     'visualAspectRatio', 'visualLayout', 'tags', 'characterTags', 'published'];
   const contentFields = [...attributionFields, 'tags', 'allTags', 'followedArtistTag'];
+  const tasteCache = new WeakMap(), relatedCache = new WeakMap();
+  const tasteFields = [...attributionFields, 'tags', 'allTags', 'characterTags', 'copyrightTags'];
   function derived(cache, item, fields, compute) {
     if (!item || typeof item !== 'object') return compute();
     const cached = cache.get(item);
@@ -232,14 +234,17 @@
     return '';
   }
 
-  function itemIdentities(item) {
-    // Snapshot values, including array entries: listings and learned file hashes
-    // can update an existing object without replacing its arrays.
-    const values = [item.key, item.contentHash, item.groupKey, item.pixivGroupKey, item.originalUrl,
+  // Snapshot values, including array entries: listings and learned file hashes
+  // can update an existing object without replacing its arrays.
+  function identityValues(item) {
+    return [item.key, item.contentHash, item.groupKey, item.pixivGroupKey, item.originalUrl,
       (item.memberKeys || []).length, ...(item.memberKeys || []),
       (item.identityKeys || []).length, ...(item.identityKeys || []),
       (item.images || []).length, ...(item.images || []),
       (item.imageRecords || []).length, ...(item.imageRecords || []).flatMap(record => [record?.url, record?.hash])];
+  }
+  function itemIdentities(item) {
+    const values = identityValues(item);
     const cached = identityCache.get(item);
     if (cached && values.length === cached.values.length &&
         values.every((value, index) => value === cached.values[index])) return cached.result;
@@ -732,6 +737,41 @@
   const groupingBatches = new WeakMap(), groupedOrigins = new WeakMap();
   const dirtyGroupedRecords = new WeakSet();
   let groupingBatchSequence = 0;
+  // Records learn metadata in place. Remember when, so that a copy sent to a
+  // worker earlier can be recognized as outdated. The main fields are compared
+  // as well: an unannounced change must cost a copy, not a wrong result.
+  const recordChanges = new WeakMap();
+  let recordChange = 0;
+  const patchValues = item => [item.title, item.rating, item.published, item.thumbnail, item.contentHash, item.originalUrl,
+    item.creatorTag, item.participants, item.tags, item.tags?.length, item.allTags, item.characterTags, item.copyrightTags,
+    item.images, item.images?.length, item.imageRecords, item.memberKeys, item.memberKeys?.length, item.groupMembers, item.identityKeys,
+    item.visualHash, item.visualPHash, item.visualLayout, item.videoSamples, item.popularityCount];
+  function listSnapshot(items) { return { rows: [...items], values: items.map(patchValues), change: recordChange }; }
+  // Describe a list as runs of an earlier snapshot plus the records which are
+  // new or changed since then. Null means nothing of the snapshot is usable.
+  function listPatch(snapshot, items) {
+    if (!snapshot) return null;
+    const positions = new Map(snapshot.rows.map((item, index) => [item, index])), patch = [];
+    let reused = 0;
+    for (const item of items) {
+      const position = positions.get(item), last = patch[patch.length - 1], sent = snapshot.values[position];
+      if (position === undefined || (recordChanges.get(item) || 0) > snapshot.change ||
+          patchValues(item).some((value, index) => value !== sent[index])) {
+        if (last?.items) last.items.push(item); else patch.push({ items: [item] });
+      } else {
+        reused++;
+        if (last && last.to === position) last.to++; else patch.push({ from: position, to: position + 1 });
+      }
+    }
+    return reused || !items.length ? patch : null;
+  }
+  function applyListPatch(rows, patch) {
+    return patch.flatMap(part => {
+      if (part.items) return part.items;
+      if (!(part.from >= 0 && part.from < part.to && part.to <= rows.length)) throw new Error('Outdated list patch');
+      return rows.slice(part.from, part.to);
+    });
+  }
   const groupingRevisions = new WeakMap();
   function groupingRevision(items) { return groupingRevisions.get(items) || 0; }
   function groupingEvidenceVersion(item) {
@@ -870,7 +910,9 @@
     invalidate(groupingBatches.get(items), whole);
     groupingRevisions.set(items, groupingRevision(items) + 1);
     groupedCache.delete(items);
+    recordChange++;
     for (const item of items) if (item && typeof item === 'object') {
+      recordChanges.set(item, recordChange);
       dirtyGroupedRecords.add(item);
       invalidate(groupedOrigins.get(item), whole);
       groupingEvidenceCache.delete(item);
@@ -1015,6 +1057,10 @@
     // Keep those records and their derived evidence warm; learned hashes and
     // mutations invalidate the origin and force the ordinary grouping path.
     if (canonicalRecommendationView(items)) return items;
+    return registerGroupedWorks(items, groupRecords(items));
+  }
+
+  function groupRecords(items) {
     const works = groupInputs(items);
     const roots = works.map((_, index) => index);
     const publications = works.map(publicationIdentities);
@@ -1151,7 +1197,7 @@
       if (!components.has(root)) components.set(root, []);
       components.get(root).push(item);
     });
-    const result = [...components.values()].map(members => {
+    return [...components.values()].map(members => {
       const preferred = members.find(item => item.source === 'danbooru') || members[0];
       const records = [];
       const keys = new Set();
@@ -1205,7 +1251,6 @@
           memberKeys: [item.key], identityKeys: [], groupMembers: [], groupingVersion: 0 })) : [],
         rating: explicit ? 'e' : questionable ? 'q' : preferred.rating };
     });
-    return registerGroupedWorks(items, result);
   }
 
   const groupingEvidenceCache = new WeakMap();
@@ -1230,36 +1275,92 @@
     return evidence;
   }
 
-  function reuseIndependentGrouping(items, changed, adding) {
-    const grouped = groupedCache.get(items), batch = groupingBatches.get(items);
-    // Reuse only an exact grouping of the previous collection. Learned
-    // metadata or adoption of a row by another batch needs a fresh result.
-    if (!grouped || !batch?.valid || batch !== groupingBatches.get(grouped) ||
-        batch.inputRevision !== groupingRevision(items) || changed.groupMembers?.length ||
-        memberKeysOf(changed).length !== 1) return null;
-
-    const evidence = new Set(groupingEvidence(changed));
-    const couldMatchVisually = [...evidence].some(token => token.startsWith('bucket:'));
-    const result = [];
-    let removed = false;
-    for (const row of grouped) {
-      if (groupedOrigins.get(row) !== batch) return null;
-      if (!adding && row.key === changed.key) {
-        if (removed || memberKeysOf(row).length !== 1) return null;
-        removed = true;
-        continue;
+  // Every rule in groupWorks connects works through a shared evidence token, so
+  // the closure over those tokens holds everything a change can join or split.
+  function connectedRows(rows, tokens, evidence = groupingEvidence, selected = () => false) {
+    const connected = new Set();
+    let pending = rows, size;
+    do {
+      size = connected.size;
+      const untouched = [];
+      for (const row of pending) {
+        const own = evidence(row);
+        let shared = selected(row);
+        for (let index = 0; !shared && index < own.length; index++) shared = tokens.has(own[index]);
+        if (!shared) { untouched.push(row); continue; }
+        connected.add(row);
+        for (const token of own) tokens.add(token);
       }
-      const tokens = groupingEvidenceCache.get(row);
-      // Only a disjoint work can leave all other components exactly as they
-      // were. A legacy union can lack the member evidence for weak matches.
-      if (!tokens || (couldMatchVisually && (row.groupingVersion !== groupingVersion || row.groupMembers?.length > 100)) ||
-          tokens.some(token => evidence.has(token))) return null;
-      result.push(row);
+      pending = untouched;
+    } while (connected.size > size && pending.length);
+    return connected;
+  }
+
+  function hasMemberKey(item, keys) {
+    if (keys.has(item.key)) return true;
+    for (const key of item.memberKeys || []) if (keys.has(key)) return true;
+    return false;
+  }
+  const collectionPositions = new WeakMap();
+  function positionsIn(items) {
+    const cached = collectionPositions.get(items);
+    if (cached?.length === items.length) return cached.positions;
+    const positions = new Map(), learn = (key, index) => { if (key && !positions.has(key)) positions.set(key, index); };
+    items.forEach((item, index) => { learn(item.key, index); for (const key of item.memberKeys || []) learn(key, index); });
+    collectionPositions.set(items, { positions, length: items.length });
+    return positions;
+  }
+
+  // Regroup only the works connected to a few changed records of a collection.
+  // Their raw records run through the complete rules in collection order, which
+  // gives the same rows as a full pass. Null leaves that pass to the caller.
+  function regroupChangedWorks(previous, next) {
+    const grouped = exactGrouping(previous);
+    if (!grouped) return null;
+    const before = new Set(previous), after = new Set(next);
+    return regroupRecords(grouped, previous, next, next.filter(item => !before.has(item)),
+      previous.filter(item => !after.has(item)));
+  }
+
+  function exactGrouping(items) {
+    const grouped = groupedCache.get(items), batch = groupingBatches.get(items);
+    // Reuse only an exact grouping of this collection. Learned metadata
+    // or adoption of a row by another batch needs a fresh result.
+    return grouped && batch?.valid && batch === groupingBatches.get(grouped) &&
+      batch.inputRevision === groupingRevision(items) &&
+      grouped.every(row => groupedOrigins.get(row) === batch) ? grouped : null;
+  }
+
+  function regroupRecords(grouped, previous, next, added, removed = []) {
+    if (added.length + removed.length > 20 ||
+        grouped.filter(row => !groupingEvidenceCache.has(row)).length > 200) return null;
+    // A legacy union does not carry the evidence of every member; read it from
+    // the records which formed that row.
+    let records;
+    const evidence = row => {
+      if (row.groupingVersion === groupingVersion && !(row.groupMembers?.length > 100)) return groupingEvidence(row);
+      if (!records) {
+        records = new Map();
+        for (const item of previous) for (const key of memberKeysOf(item)) records.set(key, [...(records.get(key) || []), item]);
+      }
+      return [...groupingEvidence(row), ...new Set(memberKeysOf(row).flatMap(key => records.get(key) || []))].flatMap(value =>
+        typeof value === 'string' ? value : groupingEvidence(value));
+    };
+    const keys = new Set([...added, ...removed].flatMap(memberKeysOf));
+    const connected = connectedRows(grouped, new Set(added.flatMap(groupingEvidence)), evidence,
+      row => hasMemberKey(row, keys));
+    for (const row of connected) for (const key of memberKeysOf(row)) keys.add(key);
+    const inputs = next.filter(item => hasMemberKey(item, keys));
+    if (inputs.length > 500) return null;
+    const positions = positionsIn(next), changed = groupRecords(inputs);
+    changed.forEach(groupingEvidence);
+    const order = new Map(), rows = [...grouped.filter(row => !connected.has(row)), ...changed];
+    for (const row of rows) {
+      let first = positions.get(row.key) ?? Infinity;
+      for (const key of row.memberKeys || []) first = Math.min(first, positions.get(key) ?? Infinity);
+      order.set(row, first);
     }
-    if (!adding) return removed ? result : null;
-    const [row] = groupWorks([changed]);
-    groupingEvidence(row);
-    return [row, ...result];
+    return rows.sort((first, second) => order.get(first) - order.get(second));
   }
 
   // The worker computes this through the same owner as incremental grouping.
@@ -1305,65 +1406,63 @@
     return true;
   }
 
+  function trustedGrouping(item) {
+    const origin = groupedOrigins.get(item);
+    // A changed child invalidates the whole canonical view, but an
+    // incremental route only needs that child's connected component.
+    return origin && !dirtyGroupedRecords.has(item) &&
+      (origin.valid || !origin.wholeInvalid);
+  }
+  // The raw records of a freshly loaded library need the identities which the
+  // worker has just computed for its rows. Only a row of exactly one work may
+  // lend them: a merged row also carries the identities of its other copies.
+  function adoptGroupedIdentities(items, result) {
+    const singles = new Map(result.filter(row => memberKeysOf(row).length === 1 && groupingEvidenceCache.has(row)).map(row => [row.key, row]));
+    for (const item of items) {
+      const row = singles.get(item.key);
+      if (!row || memberKeysOf(item).length !== 1 || item.identityKeys?.length || identityCache.has(item)) continue;
+      identityCache.set(item, { values: identityValues(item),
+        result: groupingEvidenceCache.get(row).filter(token => !token.startsWith('bucket:')) });
+    }
+  }
+
   function mergeGroupedWorks(previous, incoming) {
     incoming = (incoming || []).filter(item => item?.key);
     if (!incoming?.length) return previous || [];
     if (!previous?.length) return groupWorks(incoming);
     const known = new Set(previous);
-    const trusted = item => {
-      const origin = groupedOrigins.get(item);
-      // A changed child invalidates the whole canonical view, but an
-      // incremental route only needs that child's connected component.
-      return origin && !dirtyGroupedRecords.has(item) &&
-        (origin.valid || !origin.wholeInvalid);
-    };
     if (incoming.every(item => known.has(item) &&
-        (!groupedOrigins.has(item) || trusted(item)))) return previous;
+        (!groupedOrigins.has(item) || trustedGrouping(item)))) return previous;
     // Route reads include the entire visible publication. Existing immutable
     // records add no evidence; starting from all of them would connect every
     // creator bucket and regroup the whole route for one learned detail/page.
     // Explicitly invalidated origins still participate so new identities can
     // retire old copies, including after an in-place metadata enrichment.
-    incoming = incoming.filter(item => !known.has(item) || !trusted(item));
+    incoming = incoming.filter(item => !known.has(item) || !trustedGrouping(item));
     if (!incoming.length) return previous;
-    const buckets = new Map();
-    previous.forEach((item, index) => {
-      for (const evidence of groupingEvidence(item)) {
-        if (!buckets.has(evidence)) buckets.set(evidence, []);
-        buckets.get(evidence).push(index);
-      }
-    });
-    const affected = new Set(), visited = new Set(), pending = [...incoming];
-    for (let position = 0; position < pending.length; position++) {
-      for (const evidence of groupingEvidence(pending[position])) {
-        if (visited.has(evidence)) continue;
-        visited.add(evidence);
-        for (const index of buckets.get(evidence) || []) {
-          if (affected.has(index)) continue;
-          affected.add(index); pending.push(previous[index]);
-        }
-      }
-    }
+    const affected = connectedRows(previous, new Set(incoming.flatMap(groupingEvidence)));
     // Keep unrelated works intact. Regroup the complete connected component
     // with the same rules as a full catalog pass, then retain feed order.
-    const changed = groupWorks([...previous.filter((_, index) => affected.has(index)), ...incoming]);
+    const changed = groupWorks([...previous.filter(item => affected.has(item)), ...incoming]);
     return stableFeedItems(previous,
-      [...previous.filter((_, index) => !affected.has(index)), ...changed]);
+      [...previous.filter(item => !affected.has(item)), ...changed]);
   }
 
   function refineGrouping(items, enriched) {
-    const previous = groupedCache.get(items);
+    const previous = groupedCache.get(items), exact = exactGrouping(items);
     for (const item of enriched) {
       const member = item.groupMembers?.find(member => member.key === item.key);
       if (member) for (const field of ['visualHash', 'visualPHash', 'visualAspectRatio', 'visualLayout', 'videoSamples'])
         if (item[field]) member[field] = item[field];
     }
     invalidateGrouping(enriched);
-    if (previous) {
-      groupingRevisions.set(items, groupingRevision(items) + 1);
-      groupedCache.set(items, mergeGroupedWorks(previous, enriched));
-    }
-    else invalidateGrouping(items);
+    // Unchanged works keep their evidence. The new revision still refreshes
+    // every view which was filtered or grouped from this list.
+    groupingRevisions.set(items, groupingRevision(items) + 1);
+    if (!previous) return;
+    const regrouped = exact && regroupRecords(exact, items, items, enriched);
+    if (regrouped) registerGroupedWorks(items, regrouped);
+    else groupedCache.set(items, mergeGroupedWorks(previous, enriched));
   }
 
   function titleFromCharacters(title, characters) {
@@ -1501,8 +1600,9 @@
       .replace(/^#+/, '').replace(/[_\-\s]+/g, ' ').trim();
     // Share only pure, short string results; mutable input and long keys stay uncached.
     if (retain) {
-      if (normalizedFilterTags.size >= 4096)
-        normalizedFilterTags.delete(normalizedFilterTags.keys().next().value);
+      // Start over when full: finding a victim per tag gets slower with every
+      // eviction, and a pass over more tags than fit misses either way.
+      if (normalizedFilterTags.size >= 4096) normalizedFilterTags.clear();
       normalizedFilterTags.set(tag, normalized);
     }
     return normalized;
@@ -1702,7 +1802,7 @@
       .replace(/[_:]+/g, ' ').replace(/\s+/g, ' ').trim();
     // Pure string results are shared across works; long input is not retained.
     if (text.length <= 512) {
-      if (normalizedTags.size >= 32768) normalizedTags.delete(normalizedTags.keys().next().value);
+      if (normalizedTags.size >= 32768) normalizedTags.clear();
       normalizedTags.set(text, normalized);
     }
     return normalized;
@@ -1749,16 +1849,23 @@
     return relatedQueries(item)[0] || '';
   }
 
-  function tagOverlap(reference, candidate) {
-    let score = 0;
-    for (const tag of reference) {
-      if (candidate.includes(tag)) { score += 4; continue; }
-      if (tag.length < 4) continue;
-      if (candidate.some(other => other.startsWith(tag + ' '))) score += 1;
-    }
-    return score;
-  }
+  // The words before each space make "tag is the start of a longer tag" a
+  // lookup. Every loaded page scores all works again; their tags stay known.
+  const relatedEvidence = work => derived(relatedCache, work, tasteFields, () => {
+    const tags = meaningfulTags(artworkTags(work)), prefixes = new Set();
+    for (const tag of tags)
+      for (let end = tag.indexOf(' '); end > 0; end = tag.indexOf(' ', end + 1)) prefixes.add(tag.slice(0, end));
+    // Creator tags are shared across catalogs. On mirror sites artistId is
+    // the uploader, and neither that account nor voice/sound credits identify
+    // the artist whose work we are trying to diversify.
+    const creators = [...new Set(workParticipants(work)
+      .filter(person => person.role === 'artist' || person.role === 'animator')
+      .map(person => normalizeTag(person.tag)).filter(Boolean))];
+    return { tags, exact: new Set(tags), prefixes, creators };
+  });
 
+  // context.previous holds the already ranked works of the same list; only
+  // the new candidates are then grouped against them.
   function rankRelated(item, candidates, limit = 24, context = {}) {
     const authorTags = new Set(workParticipants(item).flatMap(person => [person.tag, person.name]).map(normalizeTag));
     const reference = meaningfulTags(artworkTags(item)).filter(tag => !authorTags.has(tag));
@@ -1767,11 +1874,14 @@
     for (const tag of item.copyrightTags || []) if (!typed.has(normalizeTag(tag))) typed.set(normalizeTag(tag), 2);
     const seen = new Set([item.key]);
     const pool = [];
-    for (const candidate of groupWorks([item, ...(candidates || [])])) {
+    const works = context.previous?.length
+      ? mergeGroupedWorks(groupWorks(context.previous), [item, ...(candidates || [])])
+      : groupWorks([item, ...(candidates || [])]);
+    for (const candidate of works) {
       if (!candidate?.key || seen.has(candidate.key) ||
           candidate.memberKeys.includes(item.key)) continue;
       seen.add(candidate.key);
-      pool.push({ candidate, tags: meaningfulTags(artworkTags(candidate)) });
+      pool.push({ candidate, ...relatedEvidence(candidate) });
     }
     // Rare shared tags (a character, an outfit) identify a similar work far better
     // than attributes found on most works. Document frequency comes from the same
@@ -1792,26 +1902,20 @@
     };
     const referenceNorm = Math.sqrt(reference.reduce((sum, tag) => sum + weightOf(tag) ** 2, 0)) || 1;
     const scored = [];
-    // Creator tags are shared across catalogs. On mirror sites artistId is
-    // the uploader, and neither that account nor voice/sound credits identify
-    // the artist whose work we are trying to diversify.
-    const creators = work => [...new Set(workParticipants(work)
-      .filter(person => person.role === 'artist' || person.role === 'animator')
-      .map(person => normalizeTag(person.tag)).filter(Boolean))];
-    const referenceArtists = new Set(creators(item));
-    for (const { candidate, tags } of pool) {
-      const overlap = tagOverlap(reference, tags);
-      if (!overlap) continue;
-      let dot = 0;
+    const referenceArtists = new Set(relatedEvidence(item).creators);
+    for (const { candidate, tags, exact, prefixes, creators: authorKeys } of pool) {
+      let dot = 0, shared = false;
       for (const tag of reference) {
-        if (tags.includes(tag)) dot += weightOf(tag) ** 2;
-        else if (tag.length >= 4 && tags.some(other => other.startsWith(tag + ' '))) dot += weightOf(tag) ** 2 * 0.25;
+        const same = exact.has(tag);
+        if (!same && !(tag.length >= 4 && prefixes.has(tag))) continue;
+        shared = true;
+        dot += weightOf(tag) ** 2 * (same ? 1 : 0.25);
       }
+      if (!shared) continue;
       const candidateNorm = Math.sqrt(tags.reduce((sum, tag) => sum + weightOf(tag) ** 2, 0)) || 1;
       // Weighted cosine similarity; the square root keeps a rich tag list from
       // being punished as heavily as a plain cosine would.
       const similarity = 10 * dot / (referenceNorm * Math.sqrt(candidateNorm * referenceNorm));
-      const authorKeys = creators(candidate);
       const sameArtist = authorKeys.some(key => referenceArtists.has(key));
       scored.push({ candidate, sameArtist, authorKeys,
       score: similarity + (candidate.source !== item.source ? 0.25 : 0) -
@@ -1829,12 +1933,14 @@
       for (const key of entry.authorKeys) artistCounts.set(key, (artistCounts.get(key) || 0) + 1);
       if (selected.length === limit) break;
     }
-    if (selected.length < limit)
+    if (selected.length < limit) {
+      const chosen = new Set(selected);
       for (const entry of scored) {
-        if (selected.includes(entry)) continue;
+        if (chosen.has(entry)) continue;
         selected.push(entry);
         if (selected.length === limit) break;
       }
+    }
     return selected.map(entry => entry.candidate);
   }
 
@@ -2198,9 +2304,12 @@
       .filter(item => isWorkHidden(item, { excludedTags: disabledTags }) ||
         recommendationRawTags(item).some(tag => disabledNormalized.has(normalizeTag(tag))))
       .flatMap(item => item.memberKeys || [item.key]));
-    const excludedKeys = new Set(groupWorks([...(liked || []), ...(candidates || [])])
+    // Only saved works that share evidence with a candidate can join one.
+    const nearby = new Set([...connectedRows(groupWorks(liked || []), new Set((candidates || []).flatMap(groupingEvidence)))]
+      .flatMap(memberKeysOf));
+    const excludedKeys = new Set([...savedKeys, ...groupWorks([...(liked || []).filter(item => hasMemberKey(item, nearby)), ...(candidates || [])])
       .filter(group => group.memberKeys.some(key => savedKeys.has(key)))
-      .flatMap(group => group.memberKeys));
+      .flatMap(group => group.memberKeys)]);
     const nameTags = new Set(recommendationTagGroups(liked, 1).names.map(({ tag }) => tag));
     const weights = recommendationWeights(liked, preferences, context.background);
     const combinations = recommendationCombinations(liked, preferences, context.background);
@@ -2318,12 +2427,14 @@
         ...(item.contentHash ? [`hash:${item.contentHash}`] : [])].filter(Boolean);
       if (identities.some(key => seen.has(key))) continue;
       identities.forEach(key => seen.add(key));
-      const author = recommendationAuthor(item) || item.key;
       // Saved works already carry their grouped identities. A bounded curation
       // factor needs tag counts, not the full query/character/combination profile
-      // or another visual grouping pass over the personal library.
-      for (const tag of recommendationWorkTags(item)) {
-        if (isBroadRecommendationTag(tag)) continue;
+      // or another visual grouping pass over the personal library. Each like
+      // publishes a new collection; only its new work has to be read.
+      const { author, tags: own } = derived(tasteCache, item, tasteFields, () => ({
+        author: recommendationAuthor(item) || item.key,
+        tags: recommendationWorkTags(item).filter(tag => !isBroadRecommendationTag(tag)) }));
+      for (const tag of own) {
         if (!tags.has(tag)) tags.set(tag, new Map());
         const authors = tags.get(tag);
         authors.set(author, (authors.get(author) || 0) + 1);
@@ -2701,7 +2812,7 @@
   const api = { normalizeSearch, favoriteTagFromQuery, completeTag, advanceSearchSources,
     rememberSearchPageStats, searchResultCounts,
     workHistoryTokens, hideViewedWorks, sameWork,
-    removeNavigationEntry, groupWorks, cacheGroupedWorks, mergeGroupedWorks, reuseIndependentGrouping,
+    removeNavigationEntry, groupWorks, cacheGroupedWorks, listSnapshot, listPatch, applyListPatch, adoptGroupedIdentities, mergeGroupedWorks, regroupChangedWorks,
     groupingRevision, groupingEvidenceVersion, groupingEvidenceSnapshot, restoreGroupingEvidence, invalidateGrouping, refineGrouping,
     needsGroupRepair, repairLegacyGroup, replaceRepairedGroups,
     workAttribution, creatorProfileRef, participantRole, participantRoleLabel, workParticipants,

@@ -23,7 +23,9 @@ internal sealed partial class LocalStore
         }
     }
     public List<CatalogItem> GetHiddenArtworks() { lock (sync) return HiddenArtworkLibrary.Get("bookmarks"); }
-    public List<CatalogItem>? SetHiddenArtwork(CatalogItem item, bool hidden)
+    private static bool IsHiddenArtwork(SavedWorksStore library, CatalogItem item) => library.FindMatchingKeys("bookmarks",
+        FavoriteArtworkTokens(JsonSerializer.SerializeToNode(item, FavoriteJson)!.AsObject()).ToHashSet(StringComparer.Ordinal), FavoriteArtworkTokens).Count > 0;
+    public SavedArtworkChange? SetHiddenArtwork(CatalogItem item, bool hidden)
     {
         if (item is null || item.Id is not { Length: > 0 and <= 100 } || item.Key != item.Source + ":" + item.Id ||
             item.Title is null || item.Thumbnail is null || item.GroupKey is null || item.PixivGroupKey is null ||
@@ -32,21 +34,11 @@ internal sealed partial class LocalStore
             !CatalogService.IsValidItem(item)) throw new ArgumentException("Invalid artwork.");
         lock (sync)
         {
+            using var fileLock = AcquireFileLock(Path.Combine(directory, "hidden-artworks.lock"));
             var library = HiddenArtworkLibrary;
-            using var held = library.AcquireProfileTransferLock();
-            var state = library.ProfileTransferSnapshot();
-            var works = state["bookmarks"]!.AsArray();
-            var node = JsonSerializer.SerializeToNode(item, Json)!.AsObject();
-            var tokens = TransferWorkTokens(node).Where(token => !TransferWeakParent(token)).ToHashSet(StringComparer.Ordinal);
-            var matches = works.OfType<JsonObject>().Where(saved => TransferWorkTokens(saved)
-                .Any(token => !TransferWeakParent(token) && tokens.Contains(token))).ToArray();
-            if (hidden && matches.Length > 0 || !hidden && matches.Length == 0)
-                return works.Deserialize<List<CatalogItem>>(Json)!;
-            if (hidden && works.Count >= 5000) return null;
-            foreach (var saved in matches) works.Remove(saved);
-            if (hidden) works.Insert(0, node);
-            library.WriteProfileTransferSnapshot(state);
-            return works.Deserialize<List<CatalogItem>>(Json)!;
+            // A work that is already hidden through a copy stays a success at the limit.
+            if (hidden && library.Count("bookmarks") >= 5000 && !IsHiddenArtwork(library, item)) return null;
+            return ChangeArtworkLibrary(library, item, hidden);
         }
     }
 }

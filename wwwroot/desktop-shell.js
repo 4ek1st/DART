@@ -16,10 +16,10 @@
     const controls = document.getElementById('window-controls');
     controls.hidden = !bridge;
     document.documentElement.classList.toggle('desktop-window', !!bridge);
-    controls.addEventListener('click', async event => {
+    // Close is confirmed by the native window: it saves the session first and
+    // can still ask about unsaved tabs when this page is unable to.
+    controls.addEventListener('click', event => {
       const command = event.target.closest('[data-window-command]')?.dataset.windowCommand;
-      if (command === 'close' && typeof window.flushClientState === 'function' &&
-          !await window.flushClientState()) return;
       if (command) windowCommand(bridge, command);
     });
     bridge?.addEventListener('message', event => {

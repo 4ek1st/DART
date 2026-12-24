@@ -152,6 +152,50 @@ test('slow Rule34 responses count toward the request interval', async () => {
   assert.deepEqual(times, [100000, 101500, 103000]);
 });
 
+// Danbooru answers with 24 works a page, exactly as many as an author keeps from an earlier visit.
+const fullPage = (entry, pages) => ({ items: Array.from({ length: 24 }, (_, index) => {
+  const id = entry.page * 24 + index;
+  return { key: `danbooru:${entry.query}:${id}`, id: String(id), source: 'danbooru', title: 'Artwork', creatorTag: entry.query,
+    rating: 'g', images: [`https://example.org/${entry.query}/${id}.jpg`], published: new Date(1.7e12 - id * 1e6).toISOString() };
+}), errors: {}, hasMore: entry.page < pages - 1, hasMoreSources: [] });
+
+test('a refresh interrupted by an outage still reaches the older pages of every author', async () => {
+  for (const scrolled of [0, 2]) {
+    let outage = false;
+    const f = fixture(entry => {
+      if (outage) throw new Error('HTTP 503');
+      return fullPage(entry, 5);
+    }, 2);
+    f.context.settings = {};
+    await f.load();
+    for (let page = 0; page < scrolled; page++) await f.more();
+    const before = f.tab.items.length;
+    outage = true; await f.load();
+    assert.equal(f.tab.items.length, before, 'loaded works stay on screen during the outage');
+    outage = false;
+    for (let round = 0; round < 8; round++) { f.advance(120000); await f.more(); }
+    assert.equal(f.tab.items.length, 240, `all pages after scrolling ${scrolled} pages before the refresh`);
+    assert.equal(f.tab.hasMore, false);
+    assert.equal(new Set(f.tab.items.map(item => item.key)).size, 240);
+  }
+});
+
+test('a source that keeps answering with the same page is still stopped', async () => {
+  for (const outage of [false, true]) {
+    let failing = outage;
+    const f = fixture(entry => {
+      if (failing) throw new Error('HTTP 503');
+      return { ...fullPage({ ...entry, page: 0 }, 5), hasMore: true };
+    }, 1);
+    f.context.settings = {};
+    await f.load(); failing = false;
+    for (let round = 0; round < 6; round++) { f.advance(120000); await f.more(); }
+    assert.equal(f.tab.items.length, 24);
+    assert.equal(f.tab.hasMore, false);
+    assert(f.requests.length <= 3, `${f.requests.length} requests for one repeated page`);
+  }
+});
+
 test('repeated temporary failures increase the pause and keep one background timer', async () => {
   const f = fixture(entry => entry.source === 'rule34'
     ? { items: [], errors: { rule34: 'Сайт ограничил частоту запросов (HTTP 429).' } }
@@ -183,6 +227,20 @@ test('a rejected API key waits for settings or a manual refresh instead of retry
   await f.load();
   assert.equal(f.tab.items.length, 3);
   assert.deepEqual(Object.keys(f.tab.followSourceErrors), []);
+});
+
+test('removing a source key while its pages remain ends that source instead of looping', async () => {
+  const f = fixture(entry => reply(entry, entry.source === 'rule34'), 2);
+  await f.load();
+  assert.equal(f.tab.hasMore, true);
+  f.context.settings.hasRule34ApiKey = false;
+  const requests = f.requests.length, works = f.tab.items.length;
+  let rounds = 0;
+  while (f.tab.hasMore && rounds < 10) { rounds++; await f.more(); }
+  assert(rounds <= 2, `${rounds} empty rounds`);
+  assert.equal(f.requests.length, requests);
+  assert.equal(f.tab.followStreams.length, 0);
+  assert.equal(f.tab.items.length, works, 'loaded works stay until the next refresh');
 });
 
 test('a background retry does not fetch for an inactive tab and resumes on activation', async () => {

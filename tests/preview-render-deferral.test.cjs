@@ -16,6 +16,8 @@ function fixture() {
   const preview = { open: true, contains: () => false, close() { this.open = false; }, replaceChildren() {} };
   const context = vm.createContext({ main, quickPreview: preview, quickPreviewRenderPending: false,
     tagPreviewController: { instance: tagTooltip },
+    contentPreferences: {}, likes: [], bookmarks: [], recent: [], follows: [], favoriteTags: [], viewedTokens: new Set(), viewedPending: new Set(),
+    CatalogLogic: { groupingRevision: () => 0 },
     currentTab: () => tab, renderChrome() {}, renderSearch: current => { painted.push([...current.items]); return current.items.join(','); },
     renderHome: current => { painted.push([...current.items]); return current.items.join(','); },
     pauseDetailVideos() {}, imageLoader: { adopt() {}, mount: () => media.push('mount'), refresh: () => media.push('refresh') },

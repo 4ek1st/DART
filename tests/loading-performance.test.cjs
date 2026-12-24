@@ -168,7 +168,7 @@ test('scrolling back above a virtual grid restores its first rows instead of lea
   const main = { dataset: { tabId: '1' }, scrollTop: 0,
     addEventListener: (name, handler) => { onScroll = handler; } };
   vm.runInNewContext(source.slice(start, end), { main, virtualScrollPending: false,
-    currentTab: () => tab, requestAnimationFrame: fn => fn(), render: () => renders++,
+    currentTab: () => tab, requestAnimationFrame: fn => fn(), moveVirtualGrids: () => renders++,
     autoFeed: { mount() {} }, groupRepairs: { scan() {} }, expireRetainedFeedWorks: () => false });
   onScroll();
   assert.equal(renders, 1);

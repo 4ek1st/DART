@@ -109,6 +109,57 @@ test('a pinned temporary search stays and the next one gets a new temporary tab'
   assert.deepEqual(searches.map(tab => [tab.query, !!tab.pinned, !!tab.preview]), [['cats', true, false], ['dogs', false, true]]);
 });
 
+test('Back past a pinned temporary search reopens the earlier one beside it', () => {
+  const f = fixture(); f.context.art = art; f.context.artTwo = artTwo;
+  f.run('createTab("home", "Главная"); openDetail(art);');
+  open(f, 'cats'); f.run('openDetail(artTwo)'); open(f, 'dogs'); f.run('pinTab(activeId); travel(-1); travel(-1);');
+  assert.equal(f.run('currentTab().query'), 'cats');
+  f.run('openDetail(art)');
+  const searches = f.context.tabs.filter(tab => tab.kind === 'search');
+  assert.deepEqual(searches.map(tab => [tab.query, !!tab.pinned, !!tab.preview]), [['dogs', true, false], ['cats', false, true]]);
+});
+
+function fullStorage(f) {
+  f.context.localStorage.setItem = () => { throw new DOMException('Storage is full', 'QuotaExceededError'); };
+}
+
+test('full browser storage does not stop an artwork or a search from opening', () => {
+  const f = fixture(); f.context.art = art;
+  f.run('createTab("home", "Главная");'); fullStorage(f);
+  let saved = 0; f.context.saveSession = () => { saved++; };
+  f.run('openDetail(art)');
+  assert.equal(f.run('currentTab().item.key'), 'danbooru:1');
+  assert.equal(f.run('currentTab().started'), true, 'the artwork page must start loading');
+  assert.equal(saved, 1, 'the profile file still receives the session');
+  assert.deepEqual(Array.from(f.context.recent, item => item.key), ['danbooru:1']);
+  open(f, 'cats', '{}');
+  assert.equal(f.run('currentTab().query'), 'cats');
+});
+
+test('full browser storage does not turn loaded artwork details into an error', async () => {
+  const f = fixture(); f.context.art = art;
+  f.run('createTab("home", "Главная"); openDetail(art);'); fullStorage(f);
+  let synced = 0;
+  Object.assign(f.context, { request: async () => ({ ...art, title: 'Detailed' }), refreshSavedDetail: () => { synced++; } });
+  vm.runInContext(slice('async function loadDetail(', '\nasync function loadCreatorWorks('), f.context);
+  await f.run('loadDetail(currentTab())');
+  assert.equal(f.run('currentTab().detailError'), false);
+  assert.equal(synced, 1, 'saved copies still receive the details');
+});
+
+test('full browser storage does not stop a repaired group from reaching the open tabs', () => {
+  const f = fixture();
+  Object.assign(f.context, { itemIndex: new Map(), quickPreviewWork: null, quickPreviewRoute: null,
+    changeFeedMedia: {}, setSavedWorks() {}, syncSavedWorkButtons() {} });
+  vm.runInContext(slice('const groupRepairs = {', '\n};') + '\n}; globalThis.repairs = groupRepairs;', f.context);
+  const parts = [art, artTwo].map(item => ({ ...item, memberKeys: [item.key] }));
+  f.run('createTab("home", "Главная");');
+  f.context.tabs[0].items = [{ ...art, memberKeys: [art.key, artTwo.key] }];
+  fullStorage(f);
+  f.context.repairs.apply(f.context.tabs[0].items[0], parts);
+  assert.deepEqual(Array.from(f.context.tabs[0].items, item => item.key), [art.key, artTwo.key]);
+});
+
 test('switching to separate tabs keeps every search permanent', () => {
   const f = fixture(); f.context.art = art;
   f.run('tabPreferences.artworkTabs = "new"; createTab("home", "Главная"); openDetail(art);');

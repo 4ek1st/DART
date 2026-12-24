@@ -9,8 +9,17 @@ internal static class FavoriteArtworksIdentityFixtureTests
     private static readonly Type Store = typeof(CatalogItem).Assembly.GetType("ArtCatalog.LocalStore")!;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static object Open(string directory) => Activator.CreateInstance(Store, [directory])!;
-    private static List<CatalogItem> Set(object store, CatalogItem item, bool favorite) =>
-        (List<CatalogItem>)Store.GetMethod("SetFavoriteArtwork")!.Invoke(store, [item, favorite])!;
+    // Applies the reply the way the page does, so every scenario below also proves the reply complete.
+    private static List<CatalogItem> Set(object store, CatalogItem item, bool favorite)
+    {
+        var before = ((LocalStore)store).GetFavoriteArtworks();
+        var change = ((LocalStore)store).SetFavoriteArtwork(item, favorite);
+        var after = ((LocalStore)store).GetFavoriteArtworks();
+        var applied = before.Where(work => !change.Removed.Contains(work.Key)).Select(work => work.Key).ToList();
+        if (change.Added is not null) applied.Insert(0, change.Added.Key);
+        Expect(change.Saved == favorite && change.Count == after.Count && applied.SequenceEqual(after.Select(work => work.Key)), "The reply must describe exactly what changed");
+        return after;
+    }
     private static void Expect(bool value, string message) { if (!value) throw new Exception(message); }
     private static CatalogItem Work(int id) => new() { Source = "danbooru", Id = id.ToString(), Key = "danbooru:" + id,
         Title = "Neutral " + id, Rating = "g", Thumbnail = "https://cdn.donmai.us/" + id + ".jpg",

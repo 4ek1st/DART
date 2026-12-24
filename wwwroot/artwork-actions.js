@@ -23,17 +23,40 @@
   function create(deps = {}) {
     const { request, changed = () => {}, toast = () => {}, tokens = item => [item?.key, ...(item?.memberKeys || [])] } = deps;
     const strong = item => tokens(item).filter(token => token && !/^group:(danbooru|gelbooru|rule34|sankaku):parent:/.test(token));
-    let base = [], current = [], index = new Set(), revision = 0, saving = Promise.resolve(), loadError = false;
-    const pending = new Map(), busy = new Set();
-    function matches(a,b) { const values = new Set(strong(a)); return strong(b).some(token => values.has(token)); }
-    function rebuild() {
-      current = [...base];
-      for (const { item, hidden } of pending.values()) {
-        current = current.filter(saved => !matches(saved,item)); if (hidden) current.unshift(item);
+    let base = [], current = [], revision = 0, saving = Promise.resolve(), loadError = false, outdated = false;
+    // The tokens each hidden work had when it entered the list. A change of one
+    // work must not read the identities of every other hidden work again.
+    const known = new Map(), index = new Map();
+    const pending = new Map(), busy = new Set(), operations = new Set();
+    function track(items) {
+      const next = new Set(items);
+      for (const [item, values] of known) if (!next.has(item)) {
+        known.delete(item);
+        for (const token of values) index.get(token) > 1 ? index.set(token, index.get(token) - 1) : index.delete(token);
       }
-      index = new Set(current.flatMap(strong)); changed();
+      for (const item of next) if (!known.has(item)) {
+        const values = [...new Set(strong(item))]; known.set(item, values);
+        for (const token of values) index.set(token, (index.get(token) || 0) + 1);
+      }
     }
-    function restore(items) { base = Array.isArray(items) ? items.filter(item => item?.key) : []; loadError = false; rebuild(); }
+    function rebuild() {
+      let items = base;
+      for (const { item, hidden } of pending.values()) {
+        const values = new Set(strong(item));
+        items = items.filter(saved => !(known.get(saved) || strong(saved)).some(token => values.has(token)));
+        if (hidden) items = [item, ...items];
+      }
+      current = [...items]; track(current); changed();
+    }
+    // The server names what changed. A different total means this page missed an earlier change.
+    function adopt(reply) {
+      if (Array.isArray(reply)) { base = reply; outdated = false; return; }
+      if (!Array.isArray(reply?.removed)) throw Error('Invalid response');
+      const removed = new Set(reply.removed);
+      base = [...(reply.added ? [reply.added] : []), ...base.filter(saved => !removed.has(saved.key))];
+      outdated = base.length !== reply.count;
+    }
+    function restore(items) { base = Array.isArray(items) ? items.filter(item => item?.key) : []; loadError = false; outdated = false; rebuild(); }
     const isHidden = item => strong(item).some(token => index.has(token));
     async function load() {
       const version = revision;
@@ -46,12 +69,19 @@
       pending.set(item.key,{ item,hidden }); revision++; rebuild();
       const operation = saving.then(async () => {
         try {
-          const items = await request('/api/hidden-artworks',{ method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item,hidden}) });
-          if (!Array.isArray(items)) throw Error('Invalid response'); base = items; loadError = false; return true;
+          adopt(await request('/api/hidden-artworks',{ method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item,hidden}) }));
+          loadError = false; return true;
         } catch { toast('Could not change artwork visibility. Please try again.'); return false; }
-        finally { pending.delete(item.key); revision++; rebuild(); }
+        finally { pending.delete(item.key); revision++; rebuild(); if (outdated && !pending.size) void load(); }
       });
-      saving = operation.catch(()=>{}); return operation;
+      saving = operation.catch(()=>{}); operations.add(operation);
+      void saving.then(() => operations.delete(operation)); return operation;
+    }
+    // True once every queued choice is saved; false when one of them failed.
+    async function settled() {
+      let saved = true;
+      while (operations.size) saved = (await Promise.all(operations)).every(Boolean) && saved;
+      return saved;
     }
     async function run(action, context) {
       const item = context?.item;
@@ -89,7 +119,7 @@
         'This image requires additional access on the source website.' : action.startsWith('copy') ? 'Could not copy. Please try again.' : 'Could not download this artwork. Please try again.'); return false; }
       finally { busy.delete(key); }
     }
-    return { load, restore, isHidden, setHidden, run, items:()=>current, pending:item=>pending.has(item?.key),
+    return { load, restore, isHidden, setHidden, settled, run, items:()=>current, pending:item=>pending.has(item?.key),
       get revision() { return revision; }, get loadError() { return loadError; } };
   }
   const api = {create,media,link,filename,validMedia};

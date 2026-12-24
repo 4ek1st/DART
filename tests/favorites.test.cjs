@@ -320,3 +320,35 @@ test('older already-loaded dated single-character works remain usable when recen
  const [card]=F.collections({summary,tags:['fern'],suggestions:[],type:'character'});
  assert.equal(card.cover.key,'danbooru:8');assert.equal(card.coverOrigin,'viewed');
 });
+test('the 101st favorite tag names the limit instead of asking to try again', async () => {
+  const messages = require('../wwwroot/locales.js');
+  for (const [status, expected] of [[409, /up to 100 favorite tags and characters/], [503, /Please try again/], [undefined, /Please try again/]]) {
+    const env = controller(async () => { throw Object.assign(new Error('HTTP'), status ? { status } : {}); });
+    assert.equal(await env.c.toggle('rain', 'tag'), false);
+    assert.deepEqual(env.tags(), ['cloud']);
+    assert.equal(env.notices.length, 1); assert.match(env.notices[0], expected);
+    assert(messages.some(row => row[0] === env.notices[0] && row.length === 3), 'translated');
+  }
+});
+test('a short star reply changes one entry and keeps every other saved work as it was', async () => {
+  const copy = value => JSON.parse(JSON.stringify(value)), hash = 'a'.repeat(32); let server = [work(1), { ...work(2), contentHash: hash }], reads = 0;
+  const env = controller(async (url, options) => {
+    if (!options) { reads++; return copy(server); }
+    const { item, favorite } = JSON.parse(options.body);
+    const removed = favorite ? [] : server.filter(saved => saved.key === item.key || item.contentHash && saved.contentHash === item.contentHash).map(saved => saved.key);
+    if (favorite) server = [{ ...item, title: 'Saved copy' }, ...server]; else server = server.filter(saved => !removed.includes(saved.key));
+    return copy({ saved: favorite, added: favorite ? server[0] : null, removed, count: server.length });
+  });
+  await env.c.loadArtworks(); const [first, second] = env.c.artworks();
+  await Promise.all([env.c.toggleArtwork(work(3)), env.c.toggleArtwork(work(4))]);
+  assert.deepEqual(env.c.artworks().map(item => item.key), ['danbooru:4', 'danbooru:3', 'danbooru:1', 'danbooru:2']);
+  assert.equal(env.c.artworks()[0].title, 'Saved copy'); assert.equal(env.c.artworks()[2], first); assert.equal(env.c.artworks()[3], second);
+  // Another copy of a saved file removes that file's entry.
+  await env.c.toggleArtwork({ ...work(9), contentHash: hash });
+  assert.deepEqual(env.c.artworks().map(item => item.key), server.map(item => item.key));
+  assert.equal(env.c.isArtworkFavorite({ ...work(2), contentHash: hash }), false); assert.equal(env.c.isArtworkFavorite(work(4)), true);
+  assert.equal(reads, 1);
+  // An entry this page does not know about yet.
+  server = [work(20), ...server]; await env.c.toggleArtwork(work(5)); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2); assert.deepEqual(env.c.artworks().map(item => item.key), server.map(item => item.key));
+});

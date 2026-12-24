@@ -317,6 +317,7 @@ async function requestJson(path, options = {}) {
   // high/low/auto. Reloads and uncached requests still use the same transport.
   const { priority, onPriorityChange, ...transportOptions } = options;
   const lane = priority || (options.method && !/^(GET|HEAD)$/i.test(options.method) ? 'foreground' : undefined);
+  const sources = catalogRequestSources(path);
   return catalogTransport().run(async signal => {
     const response = await fetch(path, { ...transportOptions, signal });
     if (!response.ok) {
@@ -330,7 +331,7 @@ async function requestJson(path, options = {}) {
         value: response.headers?.get('X-DART-Saved-Revision') || '' });
     if (Array.isArray(result?.items)) result.items = CatalogLogic.filterCatalogItems(result.items);
     return result;
-  }, options.signal, { priority: lane, onPriorityChange, group: catalogRequestSources(path) });
+  }, options.signal, { priority: lane, onPriorityChange, group: sources.length ? [...sources, 'catalog'] : sources });
 }
 
 function readMediaBlob(url, signal, options = {}) {
@@ -463,8 +464,9 @@ function publishCardEvidence(item, update, img, thumbnailIdentity) {
   if (!pending) pendingCardEvidence.set(item.key, pending = {});
   if (thumbnailIdentity) pending.thumbnail = { identity: thumbnailIdentity, update };
   else pending.videoSamples = update.videoSamples;
+  // Thumbnails arrive a few at a time while scrolling; apply them together.
   if (cardEvidenceTimer === undefined)
-    cardEvidenceTimer = setTimeout(flushCardEvidence, 24);
+    cardEvidenceTimer = setTimeout(flushCardEvidence, 250);
   if (!img.isConnected) return;
   clearTimeout(cardFingerprintTimer);
   const tab = currentTab();
@@ -557,6 +559,7 @@ function currentTab() { return findTab(activeId); }
 const rememberedInputs = new WeakMap();
 function rememberItem(item) {
   if (!item?.key) return item;
+  rememberItem.used?.add(item.key);
   const previous = itemIndex.get(item.key);
   if (previous === item) return item;
   const cached = rememberedInputs.get(item);
@@ -567,9 +570,46 @@ function rememberItem(item) {
   const remembered = CatalogLogic.mergeWorkMetadata(previous, item);
   itemIndex.set(item.key, remembered);
   rememberedInputs.set(item, { result: remembered, fields });
+  if (itemIndex.size > (rememberItem.limit || 5000)) rememberItem.sweep ||= setTimeout(pruneItemIndex, 1000);
   return remembered;
 }
 function rememberItems(items) { items.forEach(rememberItem); }
+
+// Drops works that no page refers to any more, such as those of closed tabs.
+// Showing one again puts it back; only details learned meanwhile are lost.
+async function pruneItemIndex() {
+  // Works shown again while the lists are being read count as used, too.
+  const used = rememberItem.used = new Set();
+  const routes = [...artworkRoutes], lists = [likes, bookmarks, recent, [quickPreviewWork], favoritesController.instance?.artworks(),
+    ...routes.flatMap(route => [route.engine.items, route.warmed.values()])];
+  for (const feed of new Set([...tabs, ...navigation.map(entry => entry.view),
+    ...routes.flatMap(route => [route.source, route.backup])])) if (feed) {
+    for (const view of [feed, ...Object.values(changeFeedMedia.views?.get(feed)?.modes || {})])
+      lists.push(view.items, view.related, view.creatorWorks, view.creatorCandidates, view.profileGridItems);
+    lists.push([feed.item], feed.favoriteSummary?.works, ...(feed.followGroups || []).map(group => group.items));
+  }
+  const { signal } = new AbortController();
+  try {
+    await scanTagPreviewViews(lists.filter(Boolean).map(list => [list]), item => {
+      if (item) used.add(item.key);
+      if (item?.memberKeys?.length) for (const key of item.memberKeys) used.add(key);
+    }, signal);
+    // Controls on screen find their work by key, whatever list drew them.
+    for (const { dataset } of document.querySelectorAll('[data-work-key], [data-key], [data-artwork-key], [data-artwork-tags-key]'))
+      for (const key of [dataset.workKey, dataset.key, dataset.artworkKey, dataset.artworkTagsKey]) used.add(key);
+    // The newest works may still be on their way into a tab, and works opened
+    // before serve as tag examples.
+    let old = itemIndex.size - 2000;
+    await scanTagPreviewViews([[itemIndex.keys()]], key => {
+      if (old-- <= 0) return true;
+      if (!used.has(key) && !viewedTokens.has(`key:${key}`) && !viewedPending.has(`key:${key}`)) itemIndex.delete(key);
+    }, signal);
+  } finally {
+    // A large library in use must not be swept again for every new page.
+    rememberItem.limit = Math.max(5000, itemIndex.size * 2);
+    rememberItem.used = rememberItem.sweep = undefined;
+  }
+}
 
 function creatorActionData(item, participant) {
   const attribution = CatalogLogic.workAttribution(item);
@@ -645,6 +685,8 @@ function captureClientState() {
       mediaDuplicatePairs: detailImageDeduper.duplicates.entries(),
       mediaVerifiedImages: [...detailImageDeduper.verified],
       fingerprintEvidence: typeof fingerprintCache !== 'undefined' ? fingerprintCache.snapshot() : undefined };
+  if (typeof adoptImportedState === 'function' && adoptImportedState.before)
+    for (const list of ['recent', 'recommendationExposure', 'recommendationExposureGroups']) delete state[list];
   return typeof DartClientState !== 'undefined' && DartClientState.snapshot
     ? DartClientState.snapshot(state, sessionBody) : state;
 }
@@ -655,8 +697,18 @@ function saveSession() {
     ? clientStateWriter.saveLater(captureClientState) : clientStateWriter.save(captureClientState());
 }
 
-function flushClientState() {
-  return tabs.length ? clientStateWriter.save(captureClientState()) : Promise.resolve(true);
+// Queued hides, stars and favorite tags are requests of their own and would die with
+// the page. A stuck queue has its own limit inside the ten seconds the window waits.
+async function flushClientState() {
+  let timer;
+  const limit = new Promise(resolve => { timer = setTimeout(resolve, 7000, false); });
+  const choices = Promise.all([artworkActionsController.instance?.settled(), favoritesController.instance?.settled()])
+    .then(saved => !saved.includes(false));
+  try {
+    const saved = await Promise.all([Promise.race([choices, limit]),
+      tabs.length ? clientStateWriter.save(captureClientState()) : true]);
+    return !saved.includes(false);
+  } finally { clearTimeout(timer); }
 }
 
 async function saveRecommendationTagPreference(tag, mode) {
@@ -690,8 +742,9 @@ async function loadRecommendationTagPreferences() {
 async function loadClientState() {
   try {
     const saved = await request('/api/client-state');
-    const pending = clientStateWriter.readPending();
-    const state = CatalogLogic.cleanClientState(pending || saved);
+    const pending = clientStateWriter.readPending(saved);
+    // An unsent state can lack lists that the program kept from an import.
+    const state = CatalogLogic.cleanClientState({ ...saved, ...pending });
     favoritesController().restoreOutbox(state.favoriteActivityOutbox);
     if (pending) void clientStateWriter.save(pending);
     if (Array.isArray(state.recommendationExposure)) {
@@ -772,7 +825,7 @@ function restoreSession() {
       } : {}),
       settingsSection: ['content', 'curation', 'authors', 'sources', 'tabs', 'appearance', 'language', 'privacy', 'transfer', 'upscale'].includes(saved.settingsSection)
         ? saved.settingsSection : 'content',
-      items: [], errors: {}, page: 0,
+      items: saved.kind === 'likes' ? likes : saved.kind === 'bookmarks' ? bookmarks : [], errors: {}, page: 0,
       loading: false, started: false,
       scrollTop: Math.max(0, Number(saved.scrollTop) || 0),
       pinned: !!saved.pinned,
@@ -856,7 +909,8 @@ function recordDetailVisit(tab) {
   for (const key of [tab.item.key, ...(tab.item.memberKeys || [])])
     tab.artworkRoute?.visitedKeys?.add(key);
   recent = [tab.item, ...recent.filter(entry => entry.key !== tab.item.key)].slice(0, 40);
-  localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
+  try { localStorage.setItem('artcatalog-recent', JSON.stringify(recent)); }
+  catch { /* The profile-backed session writer also stores this list. */ }
   void recordViewedWorks([tab.item]);
   favoritesController().record(tab.item);
 }
@@ -867,6 +921,14 @@ function abortTab(tab) {
   if (tab.detailLoading) { tab.started = false; tab.detailLoading = false; }
   if (tab.creatorLoading) { tab.creatorStarted = false; tab.creatorLoading = false; }
   if (tab.relatedLoading) { tab.relatedInterrupted = true; tab.relatedLoading = false; }
+  // Back can show this exact object again, and an aborted loader never settles
+  // its own state. Without results it starts over; otherwise paging continues.
+  if (tab.loading && ['home', 'search', 'profile'].includes(tab.kind)) {
+    tab.loading = false;
+    tab.requestVersion = (tab.requestVersion || 0) + 1;
+    tab.profileVersion = (tab.profileVersion || 0) + 1;
+    if (!tab.items.length) tab.started = false;
+  }
   tab.relatedVersion = (tab.relatedVersion || 0) + 1;
   if (tab.followRetryTimer) clearTimeout(tab.followRetryTimer);
   if (tab.rule34RecoveryTimer) clearTimeout(tab.rule34RecoveryTimer);
@@ -895,7 +957,8 @@ function activate(id, record = true, view = null, keepQuickPreview = false) {
   activeId = id;
   if (currentTab()?.started) currentTab().resumePrefetchAt = currentTab().scrollTop || 0;
   if (record) {
-    navigation = navigation.slice(0, navPosition + 1);
+    // Every entry can hold a whole page, so keep a long but finite way back.
+    navigation = navigation.slice(Math.max(0, navPosition - 98), navPosition + 1);
     navigation.push(navigationEntry(currentTab()));
     navPosition = navigation.length - 1;
   }
@@ -922,6 +985,7 @@ function activate(id, record = true, view = null, keepQuickPreview = false) {
       loadRelated(selected, true);
     }
   }
+  pruneArtworkRoutes();
   saveSession();
 }
 
@@ -974,8 +1038,21 @@ function travel(direction) {
   const target = navigationTarget(direction);
   if (target < 0) return;
   navPosition = target;
-  activate(navigation[target].id, false, navigation[target].view);
+  const entry = navigation[target];
+  if (entry.view && !entry.view.pinned && findTab(entry.id).pinned) moveToTemporaryTab(entry.view);
+  activate(entry.id, false, entry.view);
   renderChrome();
+}
+
+// A pinned page keeps its tab. Pages shown there before the pin come back in
+// the temporary tab instead, for every history entry that holds them.
+function moveToTemporaryTab(view) {
+  const slot = tabs.find(tab => tab.preview && !tab.pinned && (tab.kind === 'detail') === (view.kind === 'detail'));
+  const id = slot ? slot.id : nextId++;
+  for (const entry of navigation) if (entry.view === view) entry.id = id;
+  view.id = id;
+  view.preview = true;
+  if (!slot) tabs.push(view);
 }
 
 function pinTab(id, pinned = true) {
@@ -983,8 +1060,8 @@ function pinTab(id, pinned = true) {
   if (!tab) return;
   tab.pinned = pinned;
   tab.preview = false;
-  for (const entry of navigation.filter(entry => entry.id === id)) {
-    if (entry.view) { entry.view.pinned = pinned; entry.view.preview = false; }
+  if (!pinned) for (const entry of navigation.filter(entry => entry.id === id)) {
+    if (entry.view) { entry.view.pinned = false; entry.view.preview = false; }
   }
   render(); saveSession();
 }
@@ -992,10 +1069,25 @@ function pinTab(id, pinned = true) {
 function closeOtherTabs(id, mode) {
   const index = tabs.findIndex(tab => tab.id === id);
   if (index < 0) return;
-  const closing = tabs.filter((tab, position) => tab.id !== id && !tab.pinned &&
-    (mode === 'others' || position > index)).map(tab => tab.id);
-  if (closing.includes(activeId)) activate(id);
-  for (const closedId of closing) closeTab(closedId);
+  const closing = new Set(tabs.filter((tab, position) => tab.id !== id && !tab.pinned &&
+    (mode === 'others' || position > index)).map(tab => tab.id));
+  if (!closing.size) return;
+  if (closing.has(activeId)) activate(id);
+  removeTabs(closing);
+  render();
+  startTab(currentTab());
+  saveSession();
+  pruneArtworkRoutes();
+}
+
+// Drops several tabs in one pass, so the caller redraws and saves only once.
+function removeTabs(doomed) {
+  for (const tab of tabs) if (doomed.has(tab.id)) abortTab(tab);
+  for (let index = tabs.length - 1; index >= 0; index--)
+    if (doomed.has(tabs[index].id)) tabs.splice(index, 1);
+  const removedBefore = navigation.slice(0, navPosition + 1).filter(entry => doomed.has(entry.id)).length;
+  navigation = navigation.filter(entry => !doomed.has(entry.id));
+  navPosition = Math.max(-1, navPosition - removedBefore);
 }
 
 // A search or profile opened from inside an artwork behaves like the single
@@ -1021,12 +1113,7 @@ function closeSearchAndProfileTabs() {
     .map(tab => tab.id));
   if (!doomed.size) return 0;
   const activeClosed = doomed.has(activeId);
-  for (const tab of tabs) if (doomed.has(tab.id)) abortTab(tab);
-  for (let index = tabs.length - 1; index >= 0; index--)
-    if (doomed.has(tabs[index].id)) tabs.splice(index, 1);
-  const removedBefore = navigation.slice(0, navPosition + 1).filter(entry => doomed.has(entry.id)).length;
-  navigation = navigation.filter(entry => !doomed.has(entry.id));
-  navPosition = Math.max(-1, navPosition - removedBefore);
+  removeTabs(doomed);
   if (activeClosed) {
     activeId = null;
     const successor = tabs.find(tab => tab.kind === 'home') || tabs[0];
@@ -1136,7 +1223,8 @@ function openSearch(query, options = {}) {
   if (query) {
     const history = getSearchHistory().filter(entry => entry !== query);
     history.unshift(query);
-    localStorage.setItem('artcatalog-search-history', JSON.stringify(history.slice(0, 12)));
+    try { localStorage.setItem('artcatalog-search-history', JSON.stringify(history.slice(0, 12))); }
+    catch { /* The search itself does not need browser storage. */ }
   }
   hidePopover();
   const feed = 'illustrations';
@@ -1471,7 +1559,9 @@ async function refreshSavedWorks(collection, force = false) {
         // is busy. Its older snapshot must not seed caches or replace that state.
         if (revision !== state.revision) return true;
         if (Array.isArray(grouped) && typeof CatalogLogic.cacheGroupedWorks === 'function') {
-          try { CatalogLogic.cacheGroupedWorks(items, grouped); }
+          try {
+            if (CatalogLogic.cacheGroupedWorks(items, grouped)) CatalogLogic.adoptGroupedIdentities?.(items, grouped);
+          }
           catch { /* Saved data remains usable even if an optional warm result is rejected. */ }
         }
         setSavedWorks(collection, items);
@@ -1510,12 +1600,22 @@ function refreshSavedDetail(detail) {
         const members = new Set(item.memberKeys);
         if (next.memberKeys.every(key => members.has(key))) next.memberKeys = item.memberKeys;
       }
+      // Native records carry neither field, and a detail never carries the
+      // fingerprints learned here. Neither difference is a change of the work.
+      for (const field of ['groupCount', 'identityKeys']) if (!Object.hasOwn(item, field)) delete next[field];
+      if ((next.images || []).every(url => (item.images || []).includes(url)))
+        for (const field of ['visualHash', 'visualPHash', 'visualLayout', 'visualAspectRatio', 'videoSamples'])
+          if (item[field] && !(next[field]?.length || next[field] > 0)) next[field] = item[field];
       if (sameValues(item, next)) continue;
       merged ||= items.slice();
       merged[index] = next;
       changed.push(next);
     }
-    if (merged) setSavedWorks(collection, merged, changed);
+    if (merged) {
+      const grouped = CatalogLogic.regroupChangedWorks?.(items, merged);
+      if (grouped) CatalogLogic.cacheGroupedWorks(merged, grouped);
+      setSavedWorks(collection, merged, changed);
+    }
   }
 }
 
@@ -1551,10 +1651,15 @@ const groupRepairs = {
     await Promise.all([worker(), worker()]);
     const groups = CatalogLogic.repairLegacyGroup(item, posts);
     if (!groups) throw new Error('Grouping metadata incomplete');
-    await request('/api/grouping/repair', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const response = await request('/api/grouping/repair', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expected: item, groups }), signal: controller.signal });
     if (controller.signal.aborted) return;
     this.apply(item, groups);
+    // The lists now hold this split too. Without its revision the next like
+    // would take it for a foreign change and reload the whole library.
+    if (response?.changed && response.previousRevision && response.revision)
+      for (const known of Object.values(refreshSavedWorks.states || {}))
+        if (known.serverRevision === response.previousRevision) known.serverRevision = response.revision;
   },
   apply(expected, groups) {
     const replace = items => CatalogLogic.replaceRepairedGroups(items, expected, groups);
@@ -1563,7 +1668,8 @@ const groupRepairs = {
       const next = replace(items); if (next !== items) setSavedWorks(collection, next);
     }
     recent = replace(recent);
-    localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
+    try { localStorage.setItem('artcatalog-recent', JSON.stringify(recent)); }
+    catch { /* The profile-backed session writer also stores this list. */ }
     for (const tab of tabs) {
       changeFeedMedia.views?.delete(tab);
       for (const field of ['items', 'related', 'creatorWorks', 'creatorCandidates', 'profileGridItems'])
@@ -1979,6 +2085,14 @@ function settleRecommendationSourceRetries(tab, failures, successful = new Set()
     }
 }
 
+// A page interrupted before its first result has no feed to continue from, and
+// nothing on screen can start it again.
+function restartEmptyRecommendations(tab) {
+  if (!tab.started || tab.recommendationPools || tab.items.length) return;
+  tab.started = false;
+  if (tab.id === activeId) startTab(tab);
+}
+
 function retryRecommendationSources(tab, sources = null, load = true) {
   if (sources && !tab.selectedSources?.some(source => sources.includes(source))) return;
   if (tab.loading) {
@@ -2002,6 +2116,7 @@ function retryRecommendationSources(tab, sources = null, load = true) {
   tab.hasMore = recommendationPoolsHaveMore(tab.recommendationPools);
   if (load && tab.recommendationAnalysisFailed) return loadRecommendations(tab, false);
   if (load) return loadRecommendations(tab, true);
+  restartEmptyRecommendations(tab);
   if (typeof scheduleRule34Recovery === 'function') scheduleRule34Recovery(tab);
 }
 
@@ -2211,7 +2326,9 @@ async function mergeRecommendationsAsync(...args) {
     try {
       return await new Promise((resolve, reject) => {
         state.jobs.set(id, { resolve, reject, prefix: Array.isArray(args[1]) ? [...args[1]] : [] });
-        timer = setTimeout(state.fail, 10000);
+        // Only a hang guard: the first ranking of a large library on a slow
+        // computer is not a broken worker, and repeating it here would freeze.
+        timer = setTimeout(state.fail, 120000);
         try {
           const liked = args[0];
           if (!Array.isArray(liked)) { state.worker.postMessage({ id, args }); return; }
@@ -2219,8 +2336,10 @@ async function mergeRecommendationsAsync(...args) {
           const previous = state.profile;
           const reuse = previous?.items === liked && previous.length === liked.length && previous.revision === revision;
           const profileId = reuse ? previous.id : ++state.nextProfileId;
-          state.worker.postMessage({ id, profileId, args: reuse ? [null, ...args.slice(1)] : args });
-          state.profile = { id: profileId, items: liked, length: liked.length, revision };
+          const patch = !reuse && CatalogLogic.listPatch?.(previous?.rows, liked);
+          state.worker.postMessage({ id, profileId, ...(patch ? { profilePatch: patch, baseProfileId: previous.id } : {}),
+            args: reuse || patch ? [null, ...args.slice(1)] : args });
+          if (!reuse) state.profile = { id: profileId, items: liked, length: liked.length, revision, rows: CatalogLogic.listSnapshot?.(liked) };
         }
         catch { state.fail(); }
       });
@@ -2333,7 +2452,7 @@ async function loadRecommendations(tab, append = false) {
       const results = readyResults.splice(0);
       const candidateGroups = results.map(({ group, response }) =>
         ({ kind: group.kind, items: response?.items || [] }));
-      let ranked, rankingCuration, prefix, prefixLength, prefixRevision;
+      let ranked, rankingCuration, prefix, prefixLength, prefixRevision, learned = 0;
       do {
         prefix = tab.items; prefixLength = prefix.length;
         prefixRevision = CatalogLogic.groupingRevision?.(prefix) || 0;
@@ -2344,8 +2463,10 @@ async function loadRecommendations(tab, append = false) {
             { background, recentKeys: tab.recommendationRecentKeys, curation: rankingCuration }) : prefix;
         if (!valid()) return;
       } while (prefix !== tab.items || prefixLength !== tab.items.length ||
-        prefixRevision !== (CatalogLogic.groupingRevision?.(tab.items) || 0) ||
-        JSON.stringify(rankingCuration) !== JSON.stringify(contentPreferences.curation));
+        JSON.stringify(rankingCuration) !== JSON.stringify(contentPreferences.curation) ||
+        // Thumbnails keep decoding while the user scrolls. One repeat picks up
+        // their evidence; more would postpone the finished cards indefinitely.
+        prefixRevision !== (CatalogLogic.groupingRevision?.(tab.items) || 0) && !learned++);
       // Progress must count the same eligible works that the grid can display.
       // Pending views, saved aliases and manual hides cannot keep an invisible
       // feed auto-loading; rendered cards retain their current visit slots.
@@ -2640,6 +2761,7 @@ async function updateFollowFeed(tab) {
   tab.items = orderFollowFeedItems(tab, visible, newKeys);
   tab.followStableRating = tab.rating;
   tab.newKeys = newKeys;
+  tab.newWorks = newKeys.size ? visible.filter(item => (item.memberKeys || [item.key]).some(key => newKeys.has(key))).length : 0;
   tab.followSourceErrors = Object.fromEntries(tab.followStreams.filter(stream => stream.error)
     .map(stream => [stream.source, stream.error]));
   tab.hasMore = tab.followStreams.some(stream => followStreamRetryAt(stream) <= Date.now());
@@ -2758,10 +2880,16 @@ function saveFollowPreview(tab, version) {
   if (!findTab(tab.id) || version !== tab.followVersion || !tab.followGroups?.length || selectedRating(tab) === 'none') return;
   const isNew = item => [item.key, ...(item.memberKeys || [])]
     .some(key => tab.newKeys?.has(key));
-  const groups = tab.followGroups.map(({ follow, items }) => ({ key: follow.key,
-    items: [...items].sort((a, b) => Number(isNew(b)) - Number(isNew(a)) ||
-      (Date.parse(b.published || '') || 0) - (Date.parse(a.published || '') || 0))
-      .slice(0, 12) })).filter(group => group.items.length);
+  // The server keeps the first 800 records and rejects a much larger body.
+  const groups = [];
+  let left = 800;
+  for (const { follow, items } of tab.followGroups) {
+    if (!left) break;
+    const latest = [...items].sort((a, b) => Number(isNew(b)) - Number(isNew(a)) ||
+      (Date.parse(b.published || '') || 0) - (Date.parse(a.published || '') || 0)).slice(0, Math.min(12, left));
+    if (latest.length) groups.push({ key: follow.key, items: latest });
+    left -= latest.length;
+  }
   if (!groups.length) return;
   const body = JSON.stringify({ groups });
   const rating = selectedRating(tab);
@@ -2774,7 +2902,8 @@ function saveFollowPreview(tab, version) {
   writes.set(rating, entry);
   entry.promise = tab.followCacheSaveTail = (tab.followCacheSaveTail || Promise.resolve()).catch(() => {})
     .then(() => request(`/api/follows/cache?rating=${rating}`, { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body })).catch(() => {
+      headers: { 'Content-Type': 'application/json' }, body })).catch(error => {
+        globalThis.console?.warn('Following preview was not saved:', error.message);
         if (writes.get(rating) === entry) writes.delete(rating);
       });
   return entry.promise;
@@ -2795,13 +2924,17 @@ async function markFollowItemsSeen(tab, groups, version) {
   const entries = [...workKeys].filter(([, keys]) => keys.size);
   for (let i = 0; i < entries.length; i += 100) {
     if (version !== tab.followVersion || activeId !== tab.id) return;
-    const batch = entries.slice(i, i + 100);
+    const batch = entries.slice(i, i + 100), rating = tab.rating;
+    const sent = new Map(batch.map(([key, keys]) => [key, [...keys].slice(0, 100)]));
     try {
-      follows = await request('/api/follows/seen', { method: 'POST',
+      const reply = await request('/api/follows/seen', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keys: batch.map(([key]) => key), rating: tab.rating,
-          workKeys: Object.fromEntries(batch.map(([key, keys]) =>
-            [key, [...keys].slice(0, 100)])) }) });
+        body: JSON.stringify({ keys: batch.map(([key]) => key), rating, workKeys: Object.fromEntries(sent) }) });
+      // The reply only confirms. Record the same keys the store has just added,
+      // because the next feed decides from them which works are new.
+      follows = Array.isArray(reply) ? reply : follows.map(follow => !sent.has(follow.key) ? follow :
+        { ...follow, seenKeys: { ...follow.seenKeys,
+          [rating]: [...new Set([...(follow.seenKeys?.[rating] || []), ...sent.get(follow.key)])].slice(-2000) } });
       followedKeys = new Set(follows.map(CatalogLogic.followKey));
       for (const [key, keys] of batch) for (const work of [...keys].slice(0, 100))
         seen.add(token(key, work));
@@ -2899,6 +3032,7 @@ async function loadFollowFeed(tab, reshuffle = false) {
           const hasMore = entry.path.startsWith('/api/profile?') ? response.hasMore :
             response.hasMoreSources?.includes(entry.source);
           stream.buffer = items.slice(24);
+          stream.receivedKeys = new Set(items.map(item => item.key));
           stream.nextPage = hasMore ? 1 : null;
         } catch (error) {
           if (!valid() || error.name === 'AbortError') return;
@@ -2986,15 +3120,20 @@ async function loadMoreFollows(tab) {
       const entry = CatalogLogic.followFeedRequests(stream.follow, tab.rating,
         settings.hasApiKey, settings.hasRule34ApiKey, page, settings.sankakuAvailable)
         .find(request => request.source === stream.source);
-      if (!entry || page === null) return { stream, items: [] };
+      // Without a request (its key was removed) this source has nothing left to load.
+      if (!entry) stream.nextPage = null;
+      if (stream.nextPage === null) return { stream, items: [] };
       try {
         const response = await requestFollowSource(entry, controller.signal);
         Object.assign(tab.followSourceNotices, response.notices || {});
         if (response.errors?.[stream.source]) throw Object.assign(new Error(response.errors[stream.source]),
           { retryAt: response.retryAt?.[stream.source] });
         const items = decorateFollowItems(stream.follow, stream.source, response.items || []);
-        const existingKeys = new Set(stream.group.items.map(item => item.key));
-        const repeated = items.length > 0 && items.every(item => existingKeys.has(item.key));
+        // Compare with this stream's own pages: works kept from before a
+        // refresh do not mean that the source is answering with the same page.
+        const earlierKeys = stream.receivedKeys || new Set();
+        const repeated = items.length > 0 && items.every(item => earlierKeys.has(item.key));
+        stream.receivedKeys = new Set([...earlierKeys, ...items.map(item => item.key)]);
         const hasMore = entry.path.startsWith('/api/profile?') ? response.hasMore :
           response.hasMoreSources?.includes(stream.source);
         stream.emptyPages = items.length ? 0 : stream.emptyPages + 1;
@@ -3055,7 +3194,13 @@ async function loadLikes(tab) {
 }
 
 async function loadSettings() {
-  try { settings = await request('/api/settings'); }
+  try {
+    settings = await request('/api/settings');
+    if ((settings.keysUnreadable || settings.sankakuUnreadable) && !loadSettings.reported) {
+      loadSettings.reported = true;
+      toast('Не удалось прочитать сохранённые данные входа. Откройте «Источники» в настройках.');
+    }
+  }
   catch { toast('Настройки не удалось прочитать'); }
   if (currentTab()?.kind === 'settings') render();
 }
@@ -3229,7 +3374,7 @@ async function setAuthorHidden(author, hidden) {
   finally { contentPreferencesSaving = false; render(); }
 }
 
-async function saveContentPreferences(next) {
+async function saveContentPreferences(next, onSaved = () => {}) {
   if (contentPreferencesSaving) return;
   contentPreferencesSaving = true;
   ++contentPreferencesRevision;
@@ -3246,6 +3391,7 @@ async function saveContentPreferences(next) {
         hideViewedAndSaved: next.hideViewedAndSaved,
         hideFollowedArtists: next.hideFollowedArtists === true })
     });
+    onSaved();
     applyContentPreferences(saved);
     toast('Настройки сохранены');
   } catch { toast('Не удалось сохранить фильтры'); }
@@ -3289,7 +3435,8 @@ async function loadDetail(tab) {
       tab.title = tab.item.title;
       recent = recent.map(entry => entry.key === tab.item.key
         ? CatalogLogic.mergeDetailPages(entry, detail) : entry);
-      localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
+      try { localStorage.setItem('artcatalog-recent', JSON.stringify(recent)); }
+      catch { /* The profile-backed session writer also stores this list. */ }
       refreshSavedDetail(detail);
       saveSession();
     }
@@ -3383,6 +3530,18 @@ async function loadCreatorWorks(tab, retryFailed = false) {
 }
 
 function selectCreatorWorks(item, candidates, tab = null) {
+  // The page repaints for every arriving source. Its artist strip changes only
+  // with these inputs; new filters always arrive as a new preferences object.
+  const inputs = [item, item.memberKeys?.length, candidates, candidates?.length, CatalogLogic.groupingRevision?.(candidates),
+    contentPreferences, contentPreferences.curation?.enabled && likes, contentPreferences.curation?.enabled && recommendationTagPreferences];
+  const cached = tab?.artworkCreatorStrip;
+  if (cached && inputs.every((value, index) => value === cached.inputs[index])) return cached.works;
+  const works = findCreatorWorks(item, candidates, tab);
+  if (tab) tab.artworkCreatorStrip = { inputs, works };
+  return works;
+}
+
+function findCreatorWorks(item, candidates, tab) {
   const currentKeys = new Set([item.key, ...(item.memberKeys || [])]);
   const works = CatalogLogic.filterWorks(CatalogLogic.groupWorks([item, ...(candidates || [])]),
     contentPreferences).filter(entry =>
@@ -3579,11 +3738,13 @@ function mergeRelatedWorks(item, existing, incoming) {
   existing.forEach((entry, index) => {
     for (const key of [entry.key, ...(entry.memberKeys || [])]) positions.set(key, index);
   });
-  const ranked = CatalogLogic.rankRelated(item, [...existing, ...incoming], Infinity, curationContext());
+  const ranked = CatalogLogic.rankRelated(item, incoming, Infinity, { ...curationContext(), previous: existing });
   const position = entry => Math.min(...[entry.key, ...(entry.memberKeys || [])]
     .map(key => positions.get(key) ?? Infinity));
   // Appending must preserve the visible cards and the scroll position.
-  return ranked.sort((a, b) => position(a) - position(b));
+  ranked.sort((a, b) => position(a) - position(b));
+  CatalogLogic.cacheGroupedWorks?.(ranked, ranked);
+  return ranked;
 }
 
 async function loadProfile(tab, append = false, initialItems = null) {
@@ -3599,14 +3760,19 @@ async function loadProfile(tab, append = false, initialItems = null) {
     await loadSearch(tab, append, false, null, initialItems);
     return;
   }
-  if (!alive() || append && (tab.loading || tab.hasMore === false || tab.loadError)) return;
+  if (!alive()) return;
+  // The artwork viewer asks for the same page the grid may already be loading.
+  if (append && tab.loading) return tab.profilePage;
+  if (append && (tab.hasMore === false || tab.loadError)) return;
   if (!append) tab.profileController?.abort();
   const controller = new AbortController();
   tab.profileController = controller;
+  let settled;
+  tab.profilePage = new Promise(resolve => { settled = resolve; });
   const version = tab.profileVersion = (tab.profileVersion || 0) + 1;
   tab.loading = true;
   if (!append) {
-    tab.items = initialItems || []; tab.page = 0; tab.profileError = false;
+    tab.items = initialItems || []; tab.page = -1; tab.profileError = false; // No page has arrived yet.
     tab.errors = {};
     delete tab.searchMediaEmptyPages;
     if (!initialItems) delete tab.curationViews;
@@ -3654,6 +3820,7 @@ async function loadProfile(tab, append = false, initialItems = null) {
       tab.loading = false;
       if (activeId === tab.id) render();
     }
+    settled();
   }
 }
 
@@ -3679,7 +3846,7 @@ function openUploader(item, tabOptions = {}) {
     artist: id, service: '' }, rating: ratingFilterFor(item) }, tabOptions);
 }
 
-function openPreferredAttribution(item, reveal = false, tabOptions = {}) {
+function openPreferredAttribution(item, tabOptions = {}) {
   const primary = CatalogLogic.workAttribution(item, contentPreferences.attributionPriority).primary;
   if (primary.role === 'creator' || primary.role === 'contributor') openCreator(item, tabOptions);
   else if (primary.role === 'uploader') openUploader(item, tabOptions);
@@ -3700,13 +3867,7 @@ function artworkSourceSignature(source) {
 }
 
 function copyArtworkSource(source) {
-  // Preview writes hold nested promises. Follow publications are disposable
-  // caches; a detached viewer rebuilds them from its copied groups and cursors.
-  const plain = Object.fromEntries(Object.entries(source).filter(([key, value]) =>
-    !/Controller$|Timer$|^artwork|^virtual|^gridTops|^resumePrefetchAt/.test(key) &&
-    !['followCacheWrites', 'followComputed', 'followPublication'].includes(key) &&
-    typeof value !== 'function' && typeof value?.then !== 'function'));
-  if (source.kind === 'follows') plain.items = artworkFollowItems(source);
+  const plain = artworkSourceFields(source);
   // The detached feed needs the previous order. Its raw records and the
   // viewer's displayed work already carry the full media and tag metadata.
   const orderKeys = items => items.map(({ key, memberKeys }) => ({ key, memberKeys }));
@@ -3720,10 +3881,49 @@ function copyArtworkSource(source) {
       .map(stream => [`${stream.follow.key}:${stream.source}`, stream])).values()];
     delete copy.followPagingStreams;
   }
-  return { ...copy, id: nextArtworkSourceId--, artworkDetached: true,
+  return detachedArtworkSource(source, copy);
+}
+
+function artworkSourceFields(source) {
+  // Preview writes hold nested promises. Follow publications are disposable
+  // caches; a detached viewer rebuilds them from its copied groups and cursors.
+  const plain = Object.fromEntries(Object.entries(source).filter(([key, value]) =>
+    !/Controller$|Timer$|^artwork|^virtual|^gridTops|^resumePrefetchAt/.test(key) &&
+    !['followCacheWrites', 'followComputed', 'followPublication'].includes(key) &&
+    typeof value !== 'function' && typeof value?.then !== 'function'));
+  if (source.kind === 'follows') plain.items = artworkFollowItems(source);
+  return plain;
+}
+
+function detachedArtworkSource(source, fields) {
+  return { ...fields, id: nextArtworkSourceId--, artworkDetached: true,
     started: source.kind === 'follows' && source.loading ? false : source.started,
     artworkDisposed: false, loading: false, followLoadingMore: false,
     relatedLoading: false, creatorLoading: false };
+}
+
+// Almost every viewer closes before its feed does. Remember the lists and
+// cursors of this moment, but share the works: copying a whole feed for each
+// opened work froze large feeds and kept megabytes per visit in memory.
+function snapshotArtworkSource(source) {
+  const plain = artworkSourceFields(source), shared = {}, groups = new Map();
+  const group = value => {
+    if (value && !groups.has(value)) groups.set(value, { ...value, items: [...(value.items || [])] });
+    return groups.get(value);
+  };
+  const stream = value => ({ ...value, ...(value.group ? { group: group(value.group) } : {}),
+    ...(value.buffer ? { buffer: [...value.buffer] } : {}) });
+  for (const [key, value] of Object.entries(plain)) {
+    if (key === 'followGroups') shared[key] = value?.map(group);
+    else if (key === 'followStreams' || key === 'followPagingStreams') shared[key] = value?.map(stream);
+    else if (['curationViews', 'retainedFeedWorks'].includes(key)) shared[key] = value && new Map(value);
+    else if (['items', 'related', 'creatorWorks', 'creatorCandidates', 'profileGridItems', 'recommendationBackground'].includes(key) &&
+        Array.isArray(value)) shared[key] = [...value];
+    else if (['item', 'recommendationTags', 'recommendationTagGroups'].includes(key)) shared[key] = value;
+    else continue;
+    delete plain[key];
+  }
+  return { ...detachedArtworkSource(source, { ...structuredClone(plain), ...shared }), artworkSnapshot: true };
 }
 
 function artworkFollowItems(source) {
@@ -3739,7 +3939,7 @@ function artworkSourceRaw(source, list) {
 }
 
 function checkpointArtworkSource(route, source, raw = artworkSourceRaw(source, route.list)) {
-  route.backup = copyArtworkSource(source);
+  route.backup = snapshotArtworkSource(source);
   route.checkpointRaw = typeof WeakRef === 'function' ? new WeakRef(raw) : { deref: () => raw };
   route.checkpointLength = raw.length;
   route.checkpointRevision = CatalogLogic.groupingRevision(raw);
@@ -3749,7 +3949,8 @@ function artworkRouteSource(route) {
   if (!route.source.artworkDetached) {
     const sameGeneration = artworkSourceSignature(route.source) === route.signature;
     if (findTab(route.source.id) !== route.source || !sameGeneration) {
-      if (sameGeneration) route.backup = copyArtworkSource(route.source);
+      if (sameGeneration || route.backup.artworkSnapshot)
+        route.backup = copyArtworkSource(sameGeneration ? route.source : route.backup);
       route.source = route.backup;
     }
   }
@@ -4034,7 +4235,7 @@ function createArtworkRoute(from, item, origin = null) {
     returnOrigin: { source: returnSource, signature: artworkSourceSignature(returnSource),
       generation: returnSource.artworkGeneration || 0, detailKey: returnSource.kind === 'detail' ? returnSource.item?.key : '',
       preferences: contentPreferences, gridKey: returnGrid, groupId: pack?.groupId || '' },
-    backup: source.artworkDetached ? source : pageable ? copyArtworkSource(source) : {
+    backup: source.artworkDetached ? source : pageable ? snapshotArtworkSource(source) : {
       id: nextArtworkSourceId--, kind: source.kind, artworkDetached: true, started: true, items: [] },
     list: creator ? 'profile' : list, warmed: new Map(), disposed: false,
     visitedKeys: new Set([item.key, ...(item.memberKeys || [])]),
@@ -4380,7 +4581,7 @@ function quickPreviewBoundScale(value) {
 }
 
 function quickPreviewClampPan(view, width, height) {
-  const scale = quickPreviewBoundScale(view.scale);
+  const scale = Math.max(1, Math.min(6, view.scale));
   const limitX = Math.max(0, width * (scale - 1) / 2);
   const limitY = Math.max(0, height * (scale - 1) / 2);
   return {
@@ -4391,7 +4592,8 @@ function quickPreviewClampPan(view, width, height) {
 }
 
 function quickPreviewZoomAt(view, nextScale, pointX, pointY, width, height) {
-  const scale = quickPreviewBoundScale(nextScale);
+  // Snap to 100% only on the way out, so that small touchpad steps can add up.
+  const scale = nextScale > view.scale ? Math.min(6, nextScale) : quickPreviewBoundScale(nextScale);
   const ratio = scale / view.scale;
   return quickPreviewClampPan({ scale,
     x: pointX - (pointX - view.x) * ratio,
@@ -4522,7 +4724,8 @@ function renderQuickPreviewGallery() {
 
 async function prepareQuickPreviewGalleryPage(url, signal, priority = 'foreground') {
   if (CatalogLogic.videoMimeType(url)) return { url };
-  const bounded = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+  // A page the user opened has the 25-second media limit; only warm-up gives up earlier.
+  const bounded = priority === 'background' ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : signal;
   const release = imageLoader.pin(url);
   const check = () => { if (bounded.aborted) throw new DOMException('Preview cancelled', 'AbortError'); };
   try {
@@ -4586,7 +4789,12 @@ function warmQuickPreviewGallery() {
 
 function moveQuickPreviewGallery(direction) {
   if (!quickPreview.open || !quickPreviewGallery) return;
-  quickPreviewRoute?.navigationController?.abort();
+  const navigation = quickPreviewRoute?.navigationController;
+  if (navigation && !navigation.signal.aborted) {
+    navigation.abort();
+    // The cancelled step already moved the route past the artwork on screen.
+    quickPreviewRoute.engine.select(quickPreviewWork);
+  }
   quickPreviewDrag = null;
   void quickPreviewGallery.move(direction);
 }
@@ -4915,15 +5123,10 @@ async function toggleSavedWork(item, collection, likeOnly = false) {
           current = CatalogLogic.mergeWorkMetadata(current, canonical);
         current = { ...current, memberKeys: [...new Set([item.key, ...keys, ...(current.memberKeys || [])])] };
         const confirmedKeys = response.saved ? new Set(current.memberKeys) : keys;
-        const removed = [];
-        const remaining = previous.filter(entry => {
-          if (![entry.key, ...(entry.memberKeys || [])].some(key => confirmedKeys.has(key))) return true;
-          removed.push(entry);
-          return false;
-        });
+        const remaining = previous.filter(entry =>
+          ![entry.key, ...(entry.memberKeys || [])].some(key => confirmedKeys.has(key)));
         const next = response.saved ? [current, ...remaining] : remaining;
-        const independent = response.saved ? !removed.length && current : removed.length === 1 && removed[0];
-        let grouped = independent ? CatalogLogic.reuseIndependentGrouping?.(previous, independent, response.saved) : null;
+        let grouped = CatalogLogic.regroupChangedWorks?.(previous, next);
         // Continuous enrichment must not starve an acknowledged save. After
         // three superseded analyses, publish a fresh delta synchronously without
         // seeding a stale cache; the ordinary shared grouping path remains valid.
@@ -4999,6 +5202,7 @@ function invalidateSavedRecommendations(collection) {
         if (typeof autoFeed !== 'undefined') autoFeed.mount();
       }
     }
+    restartEmptyRecommendations(tab);
   }
 }
 
@@ -5135,6 +5339,74 @@ function pauseDetailVideos() {
   main.querySelectorAll('video[data-video-url]').forEach(video => video.pause());
 }
 
+// A removed player streams until the browser collects it, and holds one of the
+// few connections that thumbnails, details and likes need.
+function releaseVideo(video) {
+  video.pause(); video.removeAttribute('src'); video.load();
+}
+
+const detailVideoSource = url => `/api/video?url=${encodeURIComponent(url)}`;
+function loadDetailVideo(video, time, play) {
+  video.src = detailVideoSource(video.dataset.videoUrl);
+  if (time) video.currentTime = time;
+  const managed = detailVideos.videos.includes(video);
+  if (play && !managed && !quickPreview.open && !document.hidden) { void video.play().catch(() => {}); return; }
+  video.pause(); // Also cancels the autoplay of the new source.
+  if (play && managed) { detailVideos.waiting.add(video); detailVideos.update(); }
+}
+
+// Every player would stream at once and take the connections that thumbnails,
+// details and likes need. On a page with several videos only those on screen load
+// and play, and only one of them plays with sound.
+const detailVideos = {
+  videos: [], near: new Set(), visible: new Set(), waiting: new WeakSet(), times: new WeakMap(), observers: null,
+  mount() {
+    const found = [...main.querySelectorAll('.artwork-stage video[data-video-url]')];
+    const videos = found.length > 1 || this.videos.includes(found[0]) ? found : [];
+    if (videos.length === this.videos.length && videos.every((video, index) => video === this.videos[index])) return;
+    for (const video of videos) if (!this.videos.includes(video) && !video.currentTime) this.waiting.add(video);
+    this.videos = videos;
+    for (const set of [this.near, this.visible]) for (const video of set) if (!videos.includes(video)) set.delete(video);
+    // A strip at the edge of the screen is loaded, but nobody is watching it.
+    this.observers ||= [[this.near, '0px'], [this.visible, '-15% 0px']].map(([set, rootMargin]) =>
+      new IntersectionObserver(entries => {
+        for (const { target, isIntersecting } of entries) set[isIntersecting ? 'add' : 'delete'](target);
+        this.update();
+      }, { root: main, rootMargin }));
+    for (const observer of this.observers) {
+      observer.disconnect();
+      for (const video of videos) observer.observe(video);
+    }
+  },
+  // Fullscreen and picture-in-picture take the player out of the page.
+  seen(video) {
+    return this.visible.has(video) || video === document.fullscreenElement || video === document.pictureInPictureElement;
+  },
+  update() {
+    const away = [];
+    for (const video of this.videos) {
+      if (this.seen(video) || !video.hasAttribute('src')) continue;
+      if (!video.paused) this.waiting.add(video);
+      video.pause(); // Also cancels an autoplay that has not started yet.
+      if (!this.near.has(video)) away.push(video);
+    }
+    // A paused player still holds its stream. Two may stay open; the others
+    // continue from the same position when they come back.
+    for (const video of away.slice(0, Math.max(0, this.near.size + away.length - 2))) {
+      this.times.set(video, video.currentTime);
+      releaseVideo(video);
+    }
+    for (const video of this.videos) {
+      const seen = this.seen(video);
+      if ((seen || this.near.has(video)) && !video.hasAttribute('src')) loadDetailVideo(video, this.times.get(video), false);
+      if (!seen || !this.waiting.has(video) || quickPreview.open || document.hidden || !video.muted &&
+          this.videos.some(other => !other.paused && !other.muted && !other.error)) continue;
+      this.waiting.delete(video);
+      void video.play().catch(() => {});
+    }
+  }
+};
+
 function render() {
   tagPreviewController.instance?.reconcile();
   // Feed publications keep advancing behind the modal. Paint their newest
@@ -5156,7 +5428,8 @@ function render() {
     });
   }
   renderChrome();
-  if (!tab) { pauseDetailVideos(); main.innerHTML = ''; return; }
+  if (!tab) { pauseDetailVideos(); main.querySelectorAll('video[data-video-url]').forEach(releaseVideo); main.innerHTML = ''; return; }
+  tab.virtualGrids = { inputs: [], grids: new Map() };
   let markup = '';
   if (tab.kind === 'home') markup = renderHome(tab);
   else if (tab.kind === 'search') markup = renderSearch(tab);
@@ -5169,6 +5442,7 @@ function render() {
   else if (tab.kind === 'follows') markup = renderFollows(tab);
   else if (tab.kind === 'recent') markup = renderList('Недавно открытое', 'История просмотра хранится на этом компьютере.', tab, recent);
   else if (tab.kind === 'settings') markup = renderSettings();
+  if (tab.virtualGrids.grids.size) tab.virtualGrids.inputs = virtualGridInputs(tab);
   if (sameTab) {
     const next = document.createElement('template');
     next.innerHTML = markup;
@@ -5178,6 +5452,7 @@ function render() {
     imageLoader.refresh(main);
   } else {
     pauseDetailVideos();
+    for (const video of main.querySelectorAll('video[data-video-url]')) releaseVideo(video);
     main.innerHTML = markup;
     globalThis.DartI18n?.translateTree(main);
     imageLoader.adopt(main);
@@ -5190,8 +5465,15 @@ function render() {
   }
   for (const video of main.querySelectorAll('video[data-video-url]'))
     DartViewerPreferences.configureVideo(video, viewerPreferences);
+  if (typeof detailVideos !== 'undefined') detailVideos.mount();
   main.scrollTop = scrollTop;
+  // A long list is tall enough for its saved offset only after its rows are measured.
+  if (!sameTab && main.scrollTop < scrollTop - 1) tab.virtualPlace = { top: scrollTop };
   restoreGridAnchor(anchor);
+  finishRender(tab);
+}
+
+function finishRender(tab) {
   globalThis.DartVideoPreview?.refresh();
   measureVirtualGrids(tab);
   if (typeof recommendationExposureTracker !== 'undefined') recommendationExposureTracker.refresh();
@@ -5201,6 +5483,36 @@ function render() {
   if (typeof groupRepairs !== 'undefined') groupRepairs.scan();
   if (typeof transferredMediaHydration !== 'undefined') transferredMediaHydration.scan();
   globalThis.DartUpscale?.mounted();
+}
+
+// Everything that decides which works a feed shows. A difference since the
+// last paint needs the complete render, so scrolling never shows a stale feed.
+function virtualGridInputs(tab) {
+  const list = tab.kind === 'detail' ? tab.related : tab.kind === 'recent' ? recent : tab.items;
+  return [contentPreferences, likes, bookmarks, recent, follows, favoriteTags, viewedTokens, viewedTokens.size, viewedPending.size,
+    artworkActionsController().items(), list, list?.length, CatalogLogic.groupingRevision(list), tab.creatorWorks, tab.creatorWorks?.length,
+    tab.rating, tab.followOrder, tab.followVersion, tab.newKeys, tab.loading, tab.relatedLoading];
+}
+
+// Scrolling only moves the mounted window of the grids already on screen.
+function moveVirtualGrids(tab) {
+  const painted = tab.virtualGrids, inputs = virtualGridInputs(tab);
+  const views = [...painted?.grids || []].map(([key, view]) =>
+    [key, view, main.querySelector(`[data-grid-key="${CSS.escape(key)}"]`)]);
+  if (quickPreview.open || !views.length || inputs.some((value, index) => value !== painted.inputs[index]) ||
+      views.some(([, , wrapper]) => !wrapper?.classList.contains('virtual-grid'))) { render(); return; }
+  const scrollTop = main.scrollTop, mainTop = main.getBoundingClientRect().top;
+  for (const [key, view, wrapper] of views) {
+    tab.gridTops[key] = scrollTop + wrapper.getBoundingClientRect().top - mainTop;
+    const next = document.createElement('template');
+    next.innerHTML = renderVirtualGrid(view.items, key, view.renderItem, view.options);
+    globalThis.DartI18n?.translateTree(next.content);
+    reconcileNode(wrapper, next.content.firstElementChild);
+  }
+  imageLoader.adopt(main);
+  imageLoader.refresh(main);
+  main.scrollTop = scrollTop;
+  finishRender(tab);
 }
 
 function workMemberKeys(node) {
@@ -5257,8 +5569,10 @@ function canReconcileNode(current, next) {
     return sharesWorkMember(current.closest?.('article[data-work-key]'),
       next.closest?.('article[data-work-key]'));
   }
+  // Details bring a newly signed link to the same file; the player goes on.
   if (current.tagName === 'VIDEO')
-    return current.dataset.videoUrl === next.dataset.videoUrl;
+    return current.dataset.videoUrl === next.dataset.videoUrl ||
+      !!current.dataset.videoIdentity && current.dataset.videoIdentity === next.dataset.videoIdentity;
   return true;
 }
 
@@ -5292,6 +5606,8 @@ function reconcileChildren(parent, desired) {
   }
   while (cursor) {
     const remaining = cursor.nextSibling;
+    if (cursor.tagName === 'VIDEO') releaseVideo(cursor);
+    else for (const video of cursor.querySelectorAll?.('video[data-video-url]') || []) releaseVideo(video);
     cursor.remove();
     cursor = remaining;
   }
@@ -5312,9 +5628,12 @@ function reconcileNode(current, next) {
   // background feed updates; the normal thumbnail remains imageLoader's node.
   if (current.classList?.contains('video-preview-frame') && next.classList?.contains('video-preview-frame')) return;
   const image = current.tagName === 'IMG' && current.dataset.imageUrl;
-  const keepSrc = image && current.hasAttribute('src');
-  const failedImageUrl = current.classList.contains('failed') ?
-    current.querySelector('img[data-image-url]')?.dataset.imageUrl : '';
+  const keepSrc = image ? current.hasAttribute('src') : current.tagName === 'VIDEO';
+  const mediaUrl = node => {
+    const media = node.querySelector('img[data-image-url], video[data-video-url]');
+    return media?.dataset.imageUrl || media?.dataset.videoUrl;
+  };
+  const failedUrl = current.classList.contains('failed') ? mediaUrl(current) : '';
   for (const attribute of [...current.attributes]) {
     if (keepSrc && attribute.name === 'src') continue;
     if (!next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
@@ -5324,15 +5643,20 @@ function reconcileNode(current, next) {
     if (current.getAttribute(attribute.name) !== attribute.value)
       current.setAttribute(attribute.name, attribute.value);
   }
-  if (failedImageUrl && failedImageUrl ===
-      next.querySelector('img[data-image-url]')?.dataset.imageUrl)
-    current.classList.add('failed');
-  if (current.tagName === 'VIDEO') return;
+  if (failedUrl && failedUrl === mediaUrl(next)) current.classList.add('failed');
+  if (current.tagName === 'VIDEO') {
+    // A working player keeps its stream; one that failed takes the new link.
+    if (current.error && current.getAttribute('src') !== detailVideoSource(current.dataset.videoUrl))
+      loadDetailVideo(current, current.currentTime, true);
+    return;
+  }
   if (current.tagName === 'INPUT' && current !== document.activeElement) {
     if (current.type === 'checkbox' || current.type === 'radio') current.checked = next.checked;
     else if (current.value !== next.value) current.value = next.value;
   }
+  const selected = current.tagName === 'SELECT' && current !== document.activeElement ? next.value : null;
   reconcileChildren(current, next);
+  if (selected !== null && current.value !== selected) current.value = selected;
   if (cards) cards.set(current, { desired: cardMarkup, actual: current.outerHTML });
 }
 
@@ -5349,9 +5673,9 @@ function renderHome(tab) {
     <div class="favorite-tags">${favoriteTags.length ? favoriteTags.map((tag, i) => `<button class="tag-chip chip-${i % 6}" data-action="query" data-query="${escapeHtml(tag)}">${escapeHtml(tag.replaceAll('_', ' '))}<small>#${escapeHtml(tag)}</small></button>`).join('') : '<span class="favorite-tags-empty">Right-click a tag and save it to Favorites.</span>'}</div>
     ${renderFeedFilters(tab, { ratingAction: 'mode', sourceAction: 'filter', order: 'catalog' })}
     <section class="section"><div class="section-head"><h2>${headline}</h2><div class="section-head-actions"><button class="text-button" data-action="all">Показать все</button></div></div>
-      ${renderErrors(tab.errors)}${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(7) : !first.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : !first.length && tab.items.length && !tab.searchMedia ? emptyFeedMessage(tab) : renderGrid(first, '', new Set(), true)}
+      ${renderErrors(tab.errors)}${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(7) : !first.length && hasResultError(tab.errors) ? '<div class="empty">Результаты не получены. Повторите поиск.</div>' : !first.length && tab.items.length && !tab.searchMedia ? emptyFeedMessage(tab) : renderGrid(first, '', new Set(), true, first)}
     </section>
-    ${rest.length ? `<section class="section"><div class="section-head"><h2>Ещё из каталога</h2></div>${renderGrid(rest, 'home-rest', new Set(), true)}</section>` : ''}
+    ${rest.length ? `<section class="section"><div class="section-head"><h2>Ещё из каталога</h2></div>${renderGrid(rest, 'home-rest', new Set(), true, rest)}</section>` : ''}
     ${renderFeedTail(tab)}
   </div>`;
 }
@@ -5751,10 +6075,20 @@ function filteredRecommendationOtherTags(tab) {
   return term ? ordered.filter(({ tag }) => tag.includes(term)) : ordered;
 }
 
-function renderRecommendationOtherList(tab) {
-  const tags = filteredRecommendationOtherTags(tab);
-  return tags.length ? renderRecommendationTagChips(tags)
+function renderRecommendationOtherList(tab, tags = filteredRecommendationOtherTags(tab)) {
+  // A large library has thousands of these. Tags with a setting come first,
+  // and the filter searches all of them, so draw a readable part at a time.
+  const shown = tab.otherTagsShown || 200;
+  return tags.length ? renderRecommendationTagChips(tags.slice(0, shown)) + (tags.length > shown
+    ? `<button class="text-button" data-action="recommendation-other-more">Показать ещё</button>` : '')
     : '<span class="recommendation-other-empty">Таких тегов нет</span>';
+}
+
+function updateRecommendationOtherList(tab) {
+  const tags = filteredRecommendationOtherTags(tab), list = main.querySelector('.recommendation-other-list');
+  if (list) list.innerHTML = renderRecommendationOtherList(tab, tags);
+  const count = main.querySelector('.recommendation-other-count');
+  if (count) count.textContent = `${tags.length} из ${tab.recommendationTagGroups?.other.length || 0}`;
 }
 
 function renderRecommendationTail(tab) {
@@ -5776,12 +6110,13 @@ function renderRecommendations(tab) {
   const copyrights = groups.copyright || [];
   const visibleCopyrights = tab.showMoreRecommendationCopyright ? copyrights : copyrights.slice(0, 3);
   const hiddenCopyrightCount = Math.max(0, copyrights.length - 3);
+  const otherTags = tab.otherTagsOpen ? filteredRecommendationOtherTags(tab) : [];
   return `<div class="content"><h1>Рекомендации</h1>
     <p class="section-sub">Подборка по тегам изображений, которые вы отметили сердечком. Понравившиеся работы не повторяются.</p>
     ${!likes.length && !hasChoices ? '<div class="empty feature-empty">Поставьте лайк сердечком, и здесь появятся рекомендации.</div>' : !visibleLikes.length && !hasChoices ? '<div class="empty feature-empty">Все понравившиеся работы скрыты фильтрами. Измените настройки содержимого, чтобы получить рекомендации.</div>' : !tags.length && !hasChoices ? '<div class="empty feature-empty">У понравившихся работ пока нет подходящих тегов для подбора.</div>' : `
       <div class="recommendation-tags"><span>Ваши частые теги</span>${renderRecommendationTagChips(visibleNames, 'character')}${hiddenNameCount ? `<button class="filter-button" data-action="recommendation-tags-more" aria-expanded="${!!tab.showMoreRecommendationNames}">${tab.showMoreRecommendationNames ? 'Свернуть' : `Ещё +${hiddenNameCount}`}</button>` : ''}<button class="filter-button recommendation-other-toggle" data-action="recommendation-other" aria-expanded="${!!tab.otherTagsOpen}" aria-controls="recommendation-other-panel">Other</button></div>
       ${copyrights.length ? `<div class="recommendation-tags recommendation-copyright-tags"><span>Copyright</span>${renderRecommendationTagChips(visibleCopyrights, 'copyright')}${hiddenCopyrightCount ? `<button class="filter-button" data-action="recommendation-copyright-more" aria-expanded="${!!tab.showMoreRecommendationCopyright}">${tab.showMoreRecommendationCopyright ? 'Свернуть' : `Ещё +${hiddenCopyrightCount}`}</button>` : ''}</div>` : ''}
-      ${tab.otherTagsOpen ? `<div class="recommendation-other-panel" id="recommendation-other-panel"><div class="recommendation-other-heading"><strong>Теги содержания</strong><span class="recommendation-other-count">${filteredRecommendationOtherTags(tab).length} из ${groups.other.length}</span></div><p class="recommendation-other-note">Частые необычные теги влияют на подбор. Приглушённые общие теги учитываются только с жёлтым приоритетом. Настройка — правой кнопкой мыши.</p><input class="recommendation-other-filter" type="search" data-recommendation-other-filter value="${escapeHtml(tab.otherTagFilter || '')}" placeholder="Найти тег, например group_sex" aria-label="Найти тег содержания"><div class="recommendation-other-list">${renderRecommendationOtherList(tab)}</div></div>` : ''}
+      ${tab.otherTagsOpen ? `<div class="recommendation-other-panel" id="recommendation-other-panel"><div class="recommendation-other-heading"><strong>Теги содержания</strong><span class="recommendation-other-count">${otherTags.length} из ${groups.other.length}</span></div><p class="recommendation-other-note">Частые необычные теги влияют на подбор. Приглушённые общие теги учитываются только с жёлтым приоритетом. Настройка — правой кнопкой мыши.</p><input class="recommendation-other-filter" type="search" data-recommendation-other-filter value="${escapeHtml(tab.otherTagFilter || '')}" placeholder="Найти тег, например group_sex" aria-label="Найти тег содержания"><div class="recommendation-other-list">${renderRecommendationOtherList(tab, otherTags)}</div></div>` : ''}
       ${renderFeedFilters(tab, { ratingAction: 'recommendation-rating', sourceAction: 'recommendation-source' })}
       <section class="section"><div class="section-head"><h2>Для вас</h2><button class="text-button" data-action="recommendation-refresh">Обновить</button></div>
         ${renderErrors(tab.errors, 'recommendation-more-retry')}
@@ -5841,7 +6176,7 @@ function renderFollows(tab) {
     ${!settings.hasApiKey ? '<div class="source-notice">Для работ Gelbooru укажите API key в настройках.</div>' : ''}
     ${!follows.length ? '<div class="empty feature-empty">Добавьте тег художника или нажмите «Подписаться» на его работе.</div>' : `
       ${renderFeedFilters(tab, { ratingAction: 'follow-rating', order: 'following' })}
-      <section class="section"><div class="section-head"><h2>Последние работы${tab.newKeys?.size ? ` · ${tab.newKeys.size} новых` : ''}</h2><div class="follow-feed-actions">${sourceIcon}<button class="text-button" data-action="follow-refresh">Обновить</button></div></div>
+      <section class="section"><div class="section-head"><h2>Последние работы${tab.newKeys?.size ? ` · ${tab.newWorks} новых` : ''}</h2><div class="follow-feed-actions">${sourceIcon}<button class="text-button" data-action="follow-refresh">Обновить</button></div></div>
         ${tab.followSourceNotices?.sankaku || tab.followSourceErrors?.sankaku ? renderErrors({ sankaku: tab.followSourceErrors?.sankaku || tab.followSourceNotices.sankaku }, 'follow-refresh') : ''}
         ${tab.seenError ? '<div class="source-notice">Не удалось сохранить отметку просмотра. При следующем открытии метка «Новое» может повториться.</div>' : ''}
          ${selectedRating(tab) === "none" ? emptyNsfwRatingsMessage() : tab.loading && !tab.items.length ? skeletons(10) : tab.items.length || tab.searchMedia ? renderGrid(tab.items, 'follows', tab.newKeys, true) : tab.followComputed?.feed.items.length ? emptyFeedMessage(tab, 'follows') : '<div class="empty">В этом рейтинге пока нет изображений от авторов, на которых вы подписаны.</div>'}
@@ -6341,12 +6676,14 @@ function renderGrid(items, key = '', newKeys = new Set(), alreadyGrouped = false
 // Artwork and Favorite entity grids share one measured window and scroll
 // lifecycle. Only the card renderer differs; full source lists stay available
 // to the viewer, including covers outside the mounted window.
-function renderVirtualGrid(items, key, renderItem, { threshold = 160, overscan = 4, pitch = 260, gridClass = '' } = {}) {
+function renderVirtualGrid(items, key, renderItem, options = {}) {
+  const { threshold = 160, overscan = 4, pitch = 260, gridClass = '' } = options;
   const tab = currentTab();
   const attribute = key ? ` data-grid-key="${escapeHtml(key)}"` : '';
   const grid = `grid${gridClass ? ` ${gridClass}` : ''}`;
   if (!key || items.length <= threshold || !tab)
     return `<div${attribute}><div class="${grid}" data-render-key="cards">${items.map(renderItem).join('')}</div></div>`;
+  tab.virtualGrids?.grids.set(key, { items, renderItem, options });
   tab.virtualState ||= {};
   const state = tab.virtualState[key] ||= { cols: 7, pitch, startRow: 0, endRow: 0 };
   const cols = Math.max(1, state.cols);
@@ -6406,6 +6743,12 @@ function measureVirtualGrids(tab) {
     const firstTop = cards[0].getBoundingClientRect().top;
     let cols = 0;
     while (cols < cards.length && Math.abs(cards[cols].getBoundingClientRect().top - firstTop) < 2) cols++;
+    // Columns and row height follow the page width, so the same offset would
+    // show other works. A long list keeps its place by works instead.
+    const row = ((tab.virtualPlace?.top ?? main.scrollTop) - tab.gridTops[key]) / state.pitch;
+    const place = state.width !== undefined && state.width !== main.clientWidth && row > 0 && row < state.totalRows
+      ? { state, key, work: row * state.cols } : null;
+    state.width = main.clientWidth;
     if (cols > 0 && cols !== state.cols) { state.cols = cols; refresh = true; }
     if (cols < cards.length) {
       const pitch = cards[cols].getBoundingClientRect().top - firstTop;
@@ -6414,12 +6757,24 @@ function measureVirtualGrids(tab) {
         refresh = true;
       }
     }
+    if (refresh && place && !tab.virtualPlace?.state) tab.virtualPlace = place;
   });
-  if (refresh && !tab.virtualMeasurePending) {
+  if (tab.virtualMeasurePending) return;
+  if (!refresh) delete tab.virtualPlace;
+  else {
     tab.virtualMeasurePending = true;
     requestAnimationFrame(() => {
       tab.virtualMeasurePending = false;
-      if (currentTab()?.id === tab.id) render();
+      const place = tab.virtualPlace;
+      delete tab.virtualPlace;
+      if (currentTab()?.id !== tab.id) return;
+      const restore = () => {
+        if (place?.top) main.scrollTop = place.top;
+        else if (place && tab.virtualState[place.key] === place.state) main.scrollTop =
+          tab.gridTops[place.key] + place.work / place.state.cols * place.state.pitch;
+      };
+      // render() mounts the cards at this offset; a page that grows reaches it only afterwards.
+      restore(); render(); restore();
     });
   }
 }
@@ -6481,6 +6836,7 @@ function renderDetail(tab) {
     return `<div class="content"><div class="empty feature-empty">Эта работа скрыта фильтрами содержимого. <button class="inline-retry" data-action="content-settings">Изменить фильтры</button></div></div>`;
   const presentation = tab.artworkRoute?.presentation && artworkRouteMedia(tab.artworkRoute, item);
   const images = galleryImages(item, tab.artworkRoute, presentation);
+  const firstVideo = images.findIndex(url => CatalogLogic.videoMimeType(url));
   const tags = CatalogLogic.artworkTags(item, tab.searchQuery);
   const visibleTags = tab.showAllTags ? tags : tags.slice(0, 40);
   const visibleCreatorWorks = selectCreatorWorks(item, tab.creatorCandidates || tab.creatorWorks || [], tab);
@@ -6494,7 +6850,7 @@ function renderDetail(tab) {
   const sourceLabel = [...new Set(CatalogLogic.workSources(item).map(record => names[record.source]))]
     .join(' · ') || names[item.source] || item.source;
   return `<div class="content"><div class="detail-layout">
-    <div>${tab.detailAccessMessage || item.requiresAuthentication ? `<div class="source-notice source-warning"><span>${escapeHtml(tab.detailAccessMessage || (settings.hasSankakuSession ? 'Для этой работы Sankaku требуется дополнительный доступ аккаунта на сайте.' : item.accessMessage))}</span><button data-action="sankaku-auth">${settings.hasSankakuSession ? 'Аккаунт Sankaku' : 'Авторизуйтесь'}</button></div>` : ''}${images.length ? `<div class="artwork-stage">${images.map((url, index) => renderDetailImage(item, url, index, tab.artworkRoute, presentation)).join('')}</div>` : ''}
+    <div>${tab.detailAccessMessage || item.requiresAuthentication ? `<div class="source-notice source-warning"><span>${escapeHtml(tab.detailAccessMessage || (settings.hasSankakuSession ? 'Для этой работы Sankaku требуется дополнительный доступ аккаунта на сайте.' : item.accessMessage))}</span><button data-action="sankaku-auth">${settings.hasSankakuSession ? 'Аккаунт Sankaku' : 'Авторизуйтесь'}</button></div>` : ''}${images.length ? `<div class="artwork-stage">${images.map((url, index) => renderDetailImage(item, url, index, tab.artworkRoute, presentation, index > firstVideo)).join('')}</div>` : ''}
       <div class="detail-meta"><h1>${escapeHtml(item.title)}</h1>
         <div class="muted">${escapeHtml(sourceLabel)} · ${escapeHtml(formatDate(item.published))}${item.rating ? ` · <span${ratingLabel(item.rating) === 'Q' ? ' title="Questionable — пограничный контент"' : ''}>${escapeHtml(ratingLabel(item.rating))}</span>` : ''}</div>
         <div class="detail-actions">${savedWorkButton(item, 'bookmarks', true)}${savedWorkButton(item, 'likes', true)}
@@ -6556,7 +6912,7 @@ function renderArtworkTags(tab, tags, visibleTags) {
   }).join('')}${tags.length > 40 ? `<button class="tag-link tag-more" data-action="detail-tags-more">${tab.showAllTags ? 'Свернуть теги' : `Ещё ${tags.length - 40} тегов`}</button>` : ''}</div>`;
 }
 
-function renderDetailImage(item, url, index, route = null, presentation = null) {
+function renderDetailImage(item, url, index, route = null, presentation = null, deferred = false) {
   const video = CatalogLogic.videoMimeType(url);
   const thumbnail = (video || index === 0)
     ? presentation?.thumbnailFor(url) ?? (route?.presentation ? artworkRouteMedia(route, item, url).thumbnail : item.thumbnail)
@@ -6564,7 +6920,7 @@ function renderDetailImage(item, url, index, route = null, presentation = null) 
   if (video) {
     const poster = thumbnail && !CatalogLogic.videoMimeType(thumbnail)
       ? `/api/image?url=${encodeURIComponent(thumbnail)}` : '';
-    return `<div class="detail-video"><video data-video-url="${escapeHtml(url)}" data-video-identity="${escapeHtml(item.key + "|" + CatalogLogic.mediaCacheKey(url))}" src="/api/video?url=${encodeURIComponent(url)}"${poster ? ` poster="${escapeHtml(poster)}"` : ''} controls autoplay${viewerPreferences.videoSound ? "" : " muted"} loop playsinline preload="metadata" aria-label="${escapeHtml(item.title)}"></video><span class="video-fail" role="status">Видео не удалось воспроизвести. Попробуйте ещё раз или откройте запись на сайте.</span></div>`;
+    return `<div class="detail-video"><video data-video-url="${escapeHtml(url)}" data-video-identity="${escapeHtml(item.key + "|" + CatalogLogic.mediaCacheKey(url))}"${deferred ? '' : ` src="/api/video?url=${encodeURIComponent(url)}"`}${poster ? ` poster="${escapeHtml(poster)}"` : ''} controls${deferred ? '' : ' autoplay'}${viewerPreferences.videoSound ? "" : " muted"} loop playsinline preload="metadata" aria-label="${escapeHtml(item.title)}"></video><span class="video-fail" role="status">Видео не удалось воспроизвести. Попробуйте ещё раз или откройте запись на сайте. <button type="button" data-action="video-retry">Повторить</button></span></div>`;
   }
   const previewUrl = index === 0 ? thumbnail : '';
   const preview = imageLoader.cached(url)?.blobUrl ||
@@ -6728,9 +7084,13 @@ function profileTransferController() {
     beforeTransfer: async () => {
       if (savedWorkPending.size || contentPreferencesSaving) return false;
       await recommendationPreferenceSaveQueue;
-      return flushClientState();
+      const before = { recent, groups: recommendationExposureGroups };
+      const saved = await flushClientState();
+      if (saved && profileTransferController.instance.state.busy === 'import') adoptImportedState.before ||= before;
+      return saved;
     },
-    changed: () => {
+    changed: state => {
+      if (!state.busy && !state.result && adoptImportedState.before) void adoptImportedState().catch(() => {});
       if (currentTab()?.kind === 'settings' && currentTab().settingsSection === 'transfer') {
         const focused = document.activeElement?.id;
         render();
@@ -6742,18 +7102,9 @@ function profileTransferController() {
       // An older in-flight library read must not publish its pre-import snapshot.
       for (const state of Object.values(refreshSavedWorks.states || {})) state.revision++;
       favoritesController.instance?.invalidateCollections();
-      const refreshed = await Promise.all([refreshSavedWorks('likes', true), refreshSavedWorks('bookmarks', true),
+      const refreshed = await Promise.all([adoptImportedState().catch(() => false), refreshSavedWorks('likes', true), refreshSavedWorks('bookmarks', true),
         refreshFollows(), loadViewedTokens(), loadFavoriteTags(), favoritesController().loadArtworks(true),
         loadRecommendationTagPreferences(), loadContentPreferences()]);
-      const state = await request('/api/client-state');
-      if (Array.isArray(state.recent)) {
-        recent = CatalogLogic.filterCatalogItems(state.recent).slice(0, 40);
-        localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
-      }
-      recommendationExposureGroups = DartRecommendationExposure.cleanGroups(state.recommendationExposureGroups);
-      recommendationExposure = cleanRecommendationExposure(DartRecommendationExposure.keys(recommendationExposureGroups));
-      localStorage.setItem('dart-recommendation-exposure-groups', JSON.stringify(recommendationExposureGroups));
-      localStorage.setItem('dart-recommendation-exposure', JSON.stringify(recommendationExposure));
       if (refreshed.some(result => result === false)) throw new Error('Refresh failed');
     },
     download: (blob, name) => {
@@ -6762,6 +7113,33 @@ function profileTransferController() {
       try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
     }
   });
+}
+
+// An import merges Recently opened and the shown recommendations into the saved
+// state. Until that result is read back, session saves leave these lists out
+// (the program keeps omitted fields), so an older page copy cannot replace it.
+async function adoptImportedState() {
+  let state;
+  try { state = await request('/api/client-state'); }
+  catch (error) { setTimeout(() => { adoptImportedState().catch(() => {}); }, 3000); throw error; }
+  const { before } = adoptImportedState;
+  if (!before) return;
+  // Keep what was opened or suggested while the import was running.
+  const opened = recent.filter(entry => !before.recent.includes(entry)), openedKeys = new Set(opened.map(entry => entry.key));
+  if (Array.isArray(state.recent)) recent = [...opened, ...CatalogLogic.filterCatalogItems(state.recent)
+    .filter(entry => !openedKeys.has(entry.key))].slice(0, 40);
+  const known = new Set(DartRecommendationExposure.keys(before.groups));
+  recommendationExposureGroups = DartRecommendationExposure.append(state.recommendationExposureGroups,
+    recommendationExposureGroups.filter(group => group.some(key => !known.has(key))));
+  recommendationExposure = cleanRecommendationExposure(DartRecommendationExposure.keys(recommendationExposureGroups));
+  adoptImportedState.before = null;
+  try {
+    localStorage.setItem('artcatalog-recent', JSON.stringify(recent));
+    localStorage.setItem('dart-recommendation-exposure-groups', JSON.stringify(recommendationExposureGroups));
+    localStorage.setItem('dart-recommendation-exposure', JSON.stringify(recommendationExposure));
+  } catch { /* The profile-backed session writer also stores these lists. */ }
+  saveSession();
+  if (currentTab()?.kind === 'recent') render();
 }
 
 function profileTransferCounts(counts) {
@@ -6798,6 +7176,7 @@ function renderSettings() {
   const hideAssisted = contentPreferences.aiMode === 'generated-and-assisted';
   const excluded = contentPreferences.excludedTags || [];
   const hiddenAuthors = contentPreferences.hiddenAuthors || [];
+  const drafts = currentTab()?.settingsDrafts || {};
   const sections = [
     ['content', 'image', 'Контент', 'AI, фурри и исключённые теги'],
     ['curation', 'curation', 'Curation', 'Ratings and personal taste'],
@@ -6858,7 +7237,7 @@ function renderSettings() {
           <label class="settings-toggle"><input type="checkbox" name="showFollowedArtists" aria-describedby="followed-artists-hint" ${!contentPreferences.hideFollowedArtists ? 'checked' : ''} ${contentPreferencesSaving ? 'disabled' : ''}><span><strong>Show works by followed artists</strong><small id="followed-artists-hint">Turn off to hide their works from search, illustrations, recommendations and related works. Following and artist profiles are unaffected.</small></span></label>
         </div>
         <div class="settings-card"><h2>Исключённые теги</h2><p>Работы с указанными тегами не появятся в каталоге. Совпадение точное: #latex не скрывает #latex_gloves.</p>
-          <form id="excluded-tags-form" class="excluded-tags-form"><input name="tags" type="text" maxlength="1000" autocomplete="off" placeholder="Например, 3d, ai_generated_background" aria-label="Добавить исключённые теги" ${contentPreferencesSaving ? 'disabled' : ''}><button class="primary-button" type="submit" ${contentPreferencesSaving ? 'disabled' : ''}>Добавить</button></form>
+          <form id="excluded-tags-form" class="excluded-tags-form"><input name="tags" type="text" value="${escapeHtml(drafts.tags || '')}" maxlength="1000" autocomplete="off" placeholder="Например, 3d, ai_generated_background" aria-label="Добавить исключённые теги" ${contentPreferencesSaving ? 'disabled' : ''}><button class="primary-button" type="submit" ${contentPreferencesSaving ? 'disabled' : ''}>Добавить</button></form>
           ${excluded.length ? `<div class="excluded-tags-list">${excluded.map(tag => `<button type="button" class="excluded-tag" data-action="remove-excluded-tag" data-tag="${escapeHtml(tag)}" data-i18n-keep="${escapeHtml(JSON.stringify([tag]))}" aria-label="Убрать тег ${escapeHtml(tag)}"><span data-no-i18n>#${escapeHtml(tag.replaceAll(' ', '_'))}</span> <span aria-hidden="true">×</span></button>`).join('')}</div>` : '<p class="settings-hint">Список пуст. Можно ввести несколько тегов через запятую.</p>'}
           <p class="settings-hint">Фильтр проверяет все теги объединённой работы из Danbooru, Gelbooru, Rule34 и Sankaku.</p>
         </div>` : section === 'authors' ? `
@@ -6881,8 +7260,9 @@ function renderSettings() {
           <div class="source-filters"><span class="filter-button active">Danbooru</span><span class="filter-button ${settings.hasApiKey ? 'active' : ''}">Gelbooru ${settings.hasApiKey ? 'подключён' : 'требует ключ'}</span><span class="filter-button ${settings.hasRule34ApiKey ? 'active' : ''}">Rule34 ${settings.hasRule34ApiKey ? 'подключён' : 'требует ключ'}</span><span class="filter-button ${settings.hasSankakuSession ? 'active' : ''}">Sankaku ${settings.hasSankakuSession ? 'вход выполнен' : 'гостевой доступ'}</span></div>
         </div>
         <form id="sankaku-login-form" class="settings-card"><h2>Sankaku</h2><p>Открытые работы доступны без входа. Для ограниченных работ и расширенного поиска авторизуйтесь. Доступные функции зависят от аккаунта Sankaku.</p>
+          ${settings.sankakuUnreadable ? '<p class="source-notice" role="alert">Windows не смогла прочитать сохранённый вход в Sankaku. Войдите снова.</p>' : ''}
           ${settings.hasSankakuSession ? `<p>Вход выполнен: <strong>${escapeHtml(settings.sankakuLogin)}</strong></p><button type="button" class="secondary-button" data-action="sankaku-logout" ${sankakuSigningIn ? 'disabled' : ''}>Выйти из Sankaku</button>` : `
-          <label class="field">Логин или email<input name="login" autocomplete="username" required maxlength="200"></label>
+          <label class="field">Логин или email<input name="login" value="${escapeHtml(drafts.login || '')}" autocomplete="username" required maxlength="200"></label>
           <label class="field">Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="1000"></label>
           <button class="primary-button" type="submit" ${sankakuSigningIn ? 'disabled' : ''}>${sankakuSigningIn ? 'Входим…' : 'Войти в Sankaku'}</button>`}
           ${sankakuLoginError ? `<p role="alert">${escapeHtml(sankakuLoginError)}</p>` : ''}
@@ -6890,11 +7270,12 @@ function renderSettings() {
           <a href="https://sankaku.app/" target="_blank" rel="noopener">Открыть Sankaku ↗</a>
         </form>
         <form id="settings-form" class="settings-card"><h2>Gelbooru API</h2><p>Ключ шифруется средствами Windows и сохраняется в профиле текущего пользователя. Пустое поле ключа сохраняет уже введённый ключ.</p>
-          <label class="field">User ID<input name="userId" value="${escapeHtml(settings.userId)}" inputmode="numeric" autocomplete="off"><small>Указан в настройках вашего аккаунта Gelbooru.</small></label>
-          <label class="field">API key<input name="apiKey" type="password" value="" autocomplete="off" placeholder="${settings.hasApiKey ? 'Ключ уже сохранён' : 'Введите API key'}"><small>Чтобы удалить ключ, очистите User ID и нажмите «Сохранить».</small></label>
+          ${settings.keysUnreadable ? '<p class="source-notice" role="alert">Windows не смогла прочитать сохранённые ключи Gelbooru и Rule34. Введите их заново.</p>' : ''}
+          <label class="field">User ID<input name="userId" value="${escapeHtml(drafts.userId ?? settings.userId)}" inputmode="numeric" autocomplete="off"><small>Указан в настройках вашего аккаунта Gelbooru.</small></label>
+          <label class="field">API key<input name="apiKey" type="password" value="${escapeHtml(drafts.apiKey || '')}" autocomplete="off" placeholder="${settings.hasApiKey ? 'Ключ уже сохранён' : 'Введите API key'}"><small>Чтобы удалить ключ, очистите User ID и нажмите «Сохранить».</small></label>
           <h2 class="settings-subhead">Rule34 API</h2><p>Получите ключ в настройках аккаунта Rule34. Он хранится локально с шифрованием Windows.</p>
-          <label class="field">User ID<input name="rule34UserId" value="${escapeHtml(settings.rule34UserId)}" inputmode="numeric" autocomplete="off"><small>Ваш числовой ID на Rule34.</small></label>
-          <label class="field">API key<input name="rule34ApiKey" type="password" value="" autocomplete="off" placeholder="${settings.hasRule34ApiKey ? 'Ключ уже сохранён' : 'Введите API key'}"><small>Пустое поле сохраняет прежний ключ. Чтобы удалить его, очистите User ID и сохраните.</small></label>
+          <label class="field">User ID<input name="rule34UserId" value="${escapeHtml(drafts.rule34UserId ?? settings.rule34UserId)}" inputmode="numeric" autocomplete="off"><small>Ваш числовой ID на Rule34.</small></label>
+          <label class="field">API key<input name="rule34ApiKey" type="password" value="${escapeHtml(drafts.rule34ApiKey || '')}" autocomplete="off" placeholder="${settings.hasRule34ApiKey ? 'Ключ уже сохранён' : 'Введите API key'}"><small>Пустое поле сохраняет прежний ключ. Чтобы удалить его, очистите User ID и сохраните.</small></label>
           <button class="primary-button" type="submit">Сохранить</button>
         </form>` : ''}
       </div>
@@ -6904,6 +7285,11 @@ function renderSettings() {
 
 const sankakuMediaRecovery = {
   posts: new Map(), lanes: [Promise.resolve(), Promise.resolve()], lane: 0,
+  // The pause after a failure is for automatic readers; an explicit Retry asks again.
+  forgetFailures(item) {
+    for (const ref of CatalogLogic.workSources(item))
+      if (ref.source === 'sankaku' && this.posts.get(ref.id)?.failed) this.posts.delete(ref.id);
+  },
   post(id, signal) {
     if (!/^[A-Za-z0-9]{1,64}$/.test(id)) return Promise.resolve(null);
     const cached = this.posts.get(id);
@@ -6925,6 +7311,7 @@ const sankakuMediaRecovery = {
           const params = new URL(url).searchParams, expiry = Number(params.get('e') || params.get('expires'));
           if (Number.isFinite(expiry) && expiry > 0) until = Math.min(until, Math.max(now + 1000, expiry * 1000 - 15000));
         }
+        entry.failed = !detail;
         entry.until = [...entry.signals].every(signal => signal.aborted) ? 0 : until;
         entry.signals.clear();
         return detail;
@@ -6936,7 +7323,7 @@ const sankakuMediaRecovery = {
     }
     return entry.promise;
   },
-  apply(detail) {
+  apply(detail, changed = new Set()) {
     const savedFavorites = typeof favoritesController === 'function' ? favoritesController.instance : null;
     const lists = [likes, bookmarks, recent, savedFavorites?.artworks(), ...tabs.flatMap(tab =>
       [tab.items, tab.related, tab.creatorWorks, tab.creatorCandidates])];
@@ -6944,10 +7331,14 @@ const sankakuMediaRecovery = {
       ...tabs.map(tab => tab.item), quickPreviewWork].filter(Boolean));
     for (const item of items) {
       const updated = CatalogLogic.hydrateWorkMedia(item, detail);
-      if (updated !== item) Object.assign(item, updated);
+      if (updated !== item) { Object.assign(item, updated); changed.add(item); }
     }
-    for (const list of lists) CatalogLogic.invalidateGrouping(list);
-    savedFavorites?.invalidateArtworkViews();
+    // Refresh only this work's groups; the rest of a library stays grouped.
+    for (const list of new Set(lists.filter(Array.isArray))) {
+      const renewed = list.filter(item => changed.has(item));
+      if (renewed.length) CatalogLogic.refineGrouping(list, renewed);
+    }
+    if (changed.size) savedFavorites?.invalidateArtworkViews();
   },
   async recover(images, url, signal) {
     if (CatalogLogic.mediaCacheKey(url) === url || signal.aborted) return '';
@@ -6957,9 +7348,11 @@ const sankakuMediaRecovery = {
     if (!item) return '';
     const key = CatalogLogic.mediaCacheKey(url);
     const refs = CatalogLogic.workSources(item).filter(ref => ref.source === 'sankaku');
+    // The shared request goes on for its other readers; one that left stops waiting.
+    const left = new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
     for (const ref of refs) {
       if (signal.aborted) return '';
-      const detail = await this.post(ref.id, signal);
+      const detail = await Promise.race([this.post(ref.id, signal), left]);
       if (!detail || signal.aborted) continue;
       const renewed = [detail.thumbnail, ...(detail.images || [])].filter(Boolean)
         .find(candidate => CatalogLogic.mediaCacheKey(candidate) === key) ||
@@ -7012,7 +7405,7 @@ const transferredMediaHydration = {
           const hydrated = CatalogLogic.hydrateWorkMedia(item, detail);
           if (hydrated === item || !hydrated.thumbnail || CatalogLogic.signedMediaExpired(hydrated.thumbnail)) continue;
           Object.assign(item, hydrated);
-          sankakuMediaRecovery.apply?.(detail);rememberItem(item);
+          sankakuMediaRecovery.apply?.(detail, new Set([item]));rememberItem(item);
           if (currentTab()?.id === id) render();
           return true;
         }
@@ -7295,11 +7688,14 @@ const imageLoader = {
           this.updateCurrent(main);
           this.evict();
         } catch (error) {
-          if (error.name !== 'AbortError' && job.url !== requestedUrl &&
+          // A download that ran out of time also ends with AbortError; only this
+          // job's own controller means that the page was left.
+          const cancelled = error.name === 'AbortError' && controller.signal.aborted;
+          if (!cancelled && job.url !== requestedUrl &&
               !job.retried && job.generation === this.generation) {
             job.retried = true;
             this.queue.push(job);
-          } else if (error.name !== 'AbortError')
+          } else if (!cancelled)
             for (const img of job.images)
               if (img.isConnected && this.key(img.dataset.imageUrl) === key &&
                   !img.getAttribute('src'))
@@ -7419,13 +7815,40 @@ main.addEventListener('load', event => {
     if (tab?.kind === 'profile') scheduleProfileBanner(tab);
   }
 }, true);
+// A signed link can expire while its tab waits in the background. Renew it once
+// per failure; when that does not help, the page offers Retry.
+const renewedVideos = new WeakSet();
+async function recoverDetailVideo(video, retry = false) {
+  if (!retry && !video.hasAttribute('src')) return; // Released before this error arrived.
+  const frame = video.parentElement, url = video.dataset.videoUrl;
+  const time = video.currentTime, paused = !retry && time > 0 && video.paused;
+  if (retry) { frame.classList.remove('failed'); sankakuMediaRecovery.forgetFailures(currentTab().item); }
+  else if (renewedVideos.has(video)) { frame.classList.add('failed'); return; }
+  renewedVideos.add(video);
+  let next = url;
+  // Later details can already have brought a fresh link to a player that kept its old one.
+  if (retry || video.getAttribute('src') === detailVideoSource(url)) {
+    // Leaving the page aborts this reader together with the image jobs.
+    const controller = new AbortController();
+    imageLoader.controllers.add(controller);
+    try { next = await sankakuMediaRecovery.recover([video], url, controller.signal); }
+    finally { imageLoader.controllers.delete(controller); }
+    if (!video.isConnected || video.dataset.videoUrl !== url) return;
+    if (retry) next ||= url;
+    else if (!next || next === url) { frame.classList.add('failed'); return; }
+  }
+  video.dataset.videoUrl = next;
+  // A player that left the screen meanwhile loads the new link when it returns.
+  if (retry || video.hasAttribute('src')) loadDetailVideo(video, time, !paused);
+}
 main.addEventListener('error', event => {
-  if (event.target.matches?.('video[data-video-url]'))
-    event.target.parentElement.classList.add('failed');
+  if (event.target.matches?.('video[data-video-url]')) void recoverDetailVideo(event.target);
 }, true);
 main.addEventListener('playing', event => {
-  if (event.target.matches?.('video[data-video-url]'))
-    event.target.parentElement.classList.remove('failed');
+  if (!event.target.matches?.('video[data-video-url]')) return;
+  renewedVideos.delete(event.target);
+  detailVideos.waiting.delete(event.target);
+  event.target.parentElement.classList.remove('failed');
 }, true);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
@@ -7471,7 +7894,7 @@ main.addEventListener('scroll', () => {
         Math.floor((main.scrollTop - top) / state.pitch)));
       if (state.startRow > 0 && row < state.startRow + 2 ||
           state.endRow < state.totalRows && row > state.endRow - state.visibleRows - 2) {
-        render();
+        moveVirtualGrids(tab);
         break;
       }
     }
@@ -7479,10 +7902,10 @@ main.addEventListener('scroll', () => {
       recommendationExposureTracker.refresh();
   });
 });
-window.addEventListener('resize', () => {
-  const tab = currentTab();
-  if (tab?.virtualState) tab.virtualState = {};
-  if (tab) render();
+window.addEventListener('resize', () => { if (currentTab()) render(); });
+// The sidebar changes the page width without resizing the window.
+document.getElementById('sidebar').addEventListener('transitionend', event => {
+  if (event.propertyName === 'width' && currentTab()) render();
 });
 new ResizeObserver(() => alignTabStrip(true)).observe(tabsNode);
 
@@ -7601,11 +8024,11 @@ document.getElementById('search-form').addEventListener('submit', event => {
   openSearch(searchInput.value, currentSearchOptions());
 });
 searchInput.addEventListener('focus', showPopover);
-searchInput.addEventListener('input', () => {
+searchInput.addEventListener('input', () => { rememberSearchDraft(); showPopover(); });
+function rememberSearchDraft() {
   const tab = currentTab();
   if (tab) tab.searchDraft = { query: tab.kind === 'detail' ? '' : tab.query || '', value: searchInput.value };
-  showPopover();
-});
+}
 // Mouse ownership follows the real pointer across the modal and sidebar. The
 // modal makes main inert and fires pointerleave without moving the mouse;
 // tracking main alone either loses its position or retains an obsolete one.
@@ -7683,8 +8106,9 @@ document.addEventListener('pointerdown', event => artworkImageGestures.pointerdo
 document.addEventListener('pointermove', event => artworkImageGestures.pointermove(event), true);
 for (const type of ['keydown', 'pointercancel', 'dragstart', 'contextmenu'])
   document.addEventListener(type, () => artworkImageGestures.cancel(), true);
+// Scrolling does not cancel: a delayed open belongs to the clicked work, and
+// layout or the end of a smooth scroll also reports scrolling right after a click.
 window.addEventListener('blur', () => artworkImageGestures.cancel());
-main.addEventListener('scroll', () => artworkImageGestures.cancel());
 for (const surface of [main, quickPreview]) {
   surface.addEventListener('click', event => {
     if (artworkImageGestures.click(event)) event.stopImmediatePropagation();
@@ -7754,6 +8178,7 @@ quickPreview.addEventListener('auxclick', event => {
 quickPreview.addEventListener('click', event => {
   const previewAction = event.target.closest?.('button[data-preview-action]')?.dataset.previewAction;
   if (previewAction) {
+    if (previewAction === 'retry' || previewAction === 'gallery-retry') sankakuMediaRecovery.forgetFailures(quickPreviewWork);
     if (previewAction === 'close') closeQuickPreview();
     else if (previewAction === 'gallery-previous') moveQuickPreviewGallery(-1);
     else if (previewAction === 'gallery-next') moveQuickPreviewGallery(1);
@@ -7774,7 +8199,7 @@ quickPreview.addEventListener('click', event => {
     const bounds = quickPreview.getBoundingClientRect();
     if (event.clientX < bounds.left || event.clientX > bounds.right ||
         event.clientY < bounds.top || event.clientY > bounds.bottom) closeQuickPreview();
-  } else if (quickPreview.classList.contains('fullscreen') && quickPreviewView.scale === 1 &&
+  } else if (quickPreview.classList.contains('fullscreen') && quickPreviewView.scale <= 1.01 &&
       event.target === quickPreview.querySelector('.quick-preview-stage')) {
     closeQuickPreview();
   }
@@ -7885,8 +8310,14 @@ document.addEventListener('keydown', event => {
     showPopover();
   } else if (event.key === 'Escape' && (!popover.hidden ||
       document.activeElement === searchInput && tagSuggestionTerm)) {
-    hidePopover();
+    // Left alone, the browser would clear the text; focusing would reopen the list.
+    event.preventDefault();
     searchInput.focus();
+    hidePopover();
+  } else if (event.key === 'Escape' && document.activeElement === searchInput && searchInput.value) {
+    event.preventDefault();
+    searchInput.value = '';
+    rememberSearchDraft();
   }
 });
 document.addEventListener('click', event => {
@@ -7958,9 +8389,10 @@ function activeTagTerm() {
 function renderPopover() {
   const typed = CatalogLogic.normalizeSearch(searchInput.value);
   const history = getSearchHistory().filter(entry => !typed || entry.toLowerCase().includes(typed)).slice(0, 6);
+  const favorites = favoriteTags.filter(tag => !typed || tag.includes(typed)).slice(0, 5);
   popover.innerHTML = `${history.length ? '<div class="popover-title">Недавние запросы</div>' + history.map(entry => `<div class="popover-history-row"><button type="button" class="popover-row popover-history-query" data-query="${escapeHtml(entry)}" data-no-i18n>${escapeHtml(entry)}</button><button type="button" class="popover-history-remove" data-history-remove="${escapeHtml(entry)}" title="Remove from recent searches" aria-label="Remove from recent searches"><span aria-hidden="true">×</span></button></div>`).join('') : ''}
     ${tagSuggestions.length ? `<div class="popover-title">Теги</div>${tagSuggestions.map(tag => `<button type="button" class="popover-row tag-suggestion" data-tag="${escapeHtml(tag.name)}"><span data-no-i18n>#${escapeHtml(tag.name.replaceAll('_', ' '))}</span><span class="popover-muted" title="Число записей в каталогах до объединения, проверки доступности и применения фильтров.">${tag.sources.map(source => escapeHtml(names[source] || source)).join(' · ')} · ${Number(tag.count).toLocaleString(globalThis.DartI18n?.locale || 'en-US')}</span></button>`).join('')}` : ''}
-    ${favoriteTags.length ? `<div class="popover-title" style="margin-top:12px">Избранные теги</div>${favoriteTags.filter(tag => !typed || tag.includes(typed)).slice(0, 5).map(tag => `<button type="button" class="popover-row" data-context-tag="${escapeHtml(tag)}" data-query="${escapeHtml(tag)}"><span data-no-i18n>#${escapeHtml(tag)}</span> <span class="popover-muted">избранное</span></button>`).join('')}` : ''}`;
+    ${favorites.length ? `<div class="popover-title" style="margin-top:12px">Избранные теги</div>${favorites.map(tag => `<button type="button" class="popover-row" data-context-tag="${escapeHtml(tag)}" data-query="${escapeHtml(tag)}"><span data-no-i18n>#${escapeHtml(tag)}</span> <span class="popover-muted">избранное</span></button>`).join('')}` : ''}`;
   popover.hidden = !popover.children.length;
 }
 function showPopover() {
@@ -8063,7 +8495,7 @@ recommendationTagMenu.addEventListener('click', async event => {
       const tag = CatalogLogic.normalizeExcludedTags([context.tag])[0];
       const excludedTags = context.hidden ? contentPreferences.excludedTags.filter(entry => entry !== tag)
         : [...new Set([...contentPreferences.excludedTags, tag])];
-      if (excludedTags.length > 100) { toast('The hidden tag limit has been reached'); return; }
+      if (excludedTags.length > 1000) { toast('The hidden tag limit has been reached'); return; }
       await saveContentPreferences({ ...contentPreferences, excludedTags });
     }
     return;
@@ -8122,12 +8554,14 @@ main.addEventListener('input', event => {
   const tab = currentTab();
   if (tab?.kind === 'recommendations' && event.target.matches('[data-recommendation-other-filter]')) {
     tab.otherTagFilter = event.target.value;
-    const list = main.querySelector('.recommendation-other-list');
-    if (list) list.innerHTML = renderRecommendationOtherList(tab);
-    const count = main.querySelector('.recommendation-other-count');
-    if (count) count.textContent = `${filteredRecommendationOtherTags(tab).length} из ${tab.recommendationTagGroups?.other.length || 0}`;
+    delete tab.otherTagsShown;
+    updateRecommendationOtherList(tab);
     return;
   }
+  // Unsaved text lives in memory with its tab only, and never the password.
+  if (tab?.kind === 'settings' && event.target.name !== 'password' &&
+      event.target.closest('#settings-form, #sankaku-login-form, #excluded-tags-form'))
+    (tab.settingsDrafts ||= {})[event.target.name] = event.target.value;
   if (tab?.kind !== 'follows') return;
   if (event.target.name === 'artistTag' && event.target.closest('#artist-follow-form'))
     tab.artistTagDraft = event.target.value;
@@ -8220,12 +8654,13 @@ main.addEventListener('submit', async event => {
       toast('Один тег не может быть длиннее 100 символов'); return;
     }
     const canonicalTags = tags.flatMap(tag => CatalogLogic.normalizeExcludedTags([tag]));
-    if (new Set([...contentPreferences.excludedTags, ...canonicalTags]).size > 100) {
-      toast('Можно исключить не больше 100 тегов'); return;
+    if (new Set([...contentPreferences.excludedTags, ...canonicalTags]).size > 1000) {
+      toast('Можно исключить не больше 1000 тегов'); return;
     }
     const excludedTags = CatalogLogic.normalizeExcludedTags([
       ...contentPreferences.excludedTags, ...canonicalTags]);
-    await saveContentPreferences({ ...contentPreferences, excludedTags });
+    await saveContentPreferences({ ...contentPreferences, excludedTags },
+      () => clearSettingsDrafts({ tags: input }));
     return;
   }
   if (formNode.id === 'artist-follow-form') {
@@ -8271,6 +8706,7 @@ main.addEventListener('submit', async event => {
     try {
       settings = await request('/api/sankaku/login', { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password }) });
+      clearSettingsDrafts({ login });
       toast('Вход в Sankaku выполнен');
       for (const tab of tabs.filter(tab => tab.kind === 'detail' && tab.item?.source === 'sankaku')) loadDetail(tab);
       for (const tab of tabs.filter(tab => tab.kind === 'recommendations'))
@@ -8282,15 +8718,23 @@ main.addEventListener('submit', async event => {
   if (formNode.id !== 'settings-form') return;
   event.preventDefault();
   const form = new FormData(formNode);
+  const values = { userId: form.get('userId'), apiKey: form.get('apiKey'),
+    rule34UserId: form.get('rule34UserId'), rule34ApiKey: form.get('rule34ApiKey') };
   try {
     settings = await request('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: form.get('userId'), apiKey: form.get('apiKey'),
-        rule34UserId: form.get('rule34UserId'), rule34ApiKey: form.get('rule34ApiKey') }) });
+      body: JSON.stringify(values) });
+    clearSettingsDrafts(values);
     for (const tab of tabs.filter(tab => tab.kind === 'recommendations'))
       retryRecommendationSources(tab, ['gelbooru', 'rule34'], false);
     render(); toast('Настройки сохранены');
   } catch { toast('Не удалось сохранить настройки'); }
 });
+
+// Forget only what was saved: a field may already hold newer text.
+function clearSettingsDrafts(saved) {
+  for (const { settingsDrafts } of tabs) for (const [name, value] of Object.entries(saved))
+    if (settingsDrafts?.[name] === value) delete settingsDrafts[name];
+}
 
 main.addEventListener('mousedown', event => {
   if (event.button === 1 && event.target.closest('[data-action="open"]')) event.preventDefault();
@@ -8348,7 +8792,7 @@ main.addEventListener('auxclick', event => {
   if (action === 'creator-profile') openCreator(item, keep);
   else if (action === 'uploader-profile') openUploader(item, keep);
   else if (control.dataset.creatorId) openCreator(item, keep);
-  else openPreferredAttribution(item, false, keep);
+  else openPreferredAttribution(item, keep);
 });
 
 main.addEventListener('click', event => {
@@ -8368,6 +8812,7 @@ main.addEventListener('click', event => {
   if (action === 'artwork-restore' && item) { void artworkActionsController().setHidden(item,false); return; }
   if (action === 'hidden-artworks-retry') { void artworkActionsController().load(); return; }
   if (action === 'hidden-artworks-more') { tab.hiddenArtworksOpen=true;tab.hiddenArtworkLimit=(tab.hiddenArtworkLimit||50)+50;render();return; }
+  if (action === 'video-retry') { void recoverDetailVideo(control.closest('.detail-video').querySelector('video'), true); return; }
   if (action === 'zoom-image' && tab?.kind === 'detail') {
     const artwork = quickPreviewArtworkAt(control, tab, itemIndex);
     if (artwork) openQuickPreview(artwork, 'fullscreen');
@@ -8402,7 +8847,7 @@ main.addEventListener('click', event => {
   else if (action === 'attribution-primary' && item) {
     const tabOptions = { temporary: tab?.kind === 'detail', separate: event.shiftKey };
     if (control.dataset.creatorId) openCreator(item, tabOptions);
-    else openPreferredAttribution(item, reveal, tabOptions);
+    else openPreferredAttribution(item, tabOptions);
   }
   else if (action === 'creator-profile' && item)
     openCreator(item, { temporary: tab?.kind === 'detail', separate: event.shiftKey });
@@ -8467,7 +8912,12 @@ main.addEventListener('click', event => {
   }
   else if (action === 'recommendation-other' && tab?.kind === 'recommendations') {
     tab.otherTagsOpen = !tab.otherTagsOpen;
+    delete tab.otherTagsShown;
     render();
+  }
+  else if (action === 'recommendation-other-more' && tab?.kind === 'recommendations') {
+    tab.otherTagsShown = (tab.otherTagsShown || 200) + 400;
+    updateRecommendationOtherList(tab);
   }
   else if (action === 'all') openSearch('', { rating: tab?.rating || 'general',
     selectedSources: tab?.selectedSources || [...defaultSources],

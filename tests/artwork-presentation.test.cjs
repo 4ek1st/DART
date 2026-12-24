@@ -162,6 +162,7 @@ test('rendering a large mixed gallery prepares its media once and keeps the sele
   const markup = f.context.renderDetail(tab);
   assert.equal((markup.match(/class="detail-image"/g) || []).length, 90);
   assert.equal((markup.match(/class="detail-video"/g) || []).length, 10);
+  assert.equal((markup.match(/ src="\/api\/video/g) || []).length, 1, 'only the first player starts with a stream');
   assert.match(markup, /data-image-url="https:\/\/example\.test\/forest-0\.jpg" data-preview-url="https:\/\/example\.test\/forest-0\.jpg"/);
   assert(markup.includes(`poster="/api/image?url=${encodeURIComponent(cover)}"`));
   assert(mediaReads <= 3, `one gallery drew from ${mediaReads} whole-gallery media reads`);

@@ -150,7 +150,9 @@ test('worker reuses the liked profile and sends metadata again after its explici
   assert.notEqual(messages[2].profileId, messages[1].profileId);
   const replaced = [...liked];
   await merge(replaced, ...args.slice(1));
-  assert.equal(messages[3].args[0].length, liked.length);
+  assert.equal(messages[3].args[0], null, 'the same works in a new array need no second copy');
+  assert.deepEqual(plain(messages[3].profilePatch), [{ from: 0, to: liked.length }]);
+  assert.equal(messages[3].baseProfileId, messages[2].profileId);
   assert.notEqual(messages[3].profileId, messages[2].profileId);
 });
 

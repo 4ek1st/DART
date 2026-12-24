@@ -61,3 +61,53 @@ test('related diversity counts all visual collaborators but does not group uncre
   }));
   assert.equal(logic.rankRelated(anchor, uncredited, 5).length, 5);
 });
+
+test('each arriving page gives the exact full ranking without reading the loaded works again', () => {
+  const app = require('node:fs').readFileSync(require.resolve('../wwwroot/app.js'), 'utf8');
+  const start = app.indexOf('function mergeRelatedWorks('), code = app.slice(start, app.indexOf('\nasync function loadProfile(', start));
+  const merge = CatalogLogic => require('node:vm').runInNewContext(code + '\nmergeRelatedWorks', { CatalogLogic, curationContext: () => ({}) });
+  const full = { ...logic, rankRelated: (item, incoming, limit, { previous = [], ...context }) =>
+    logic.rankRelated(item, structuredClone([...previous, ...incoming]), limit, context) };
+  let seed = 3;
+  const random = limit => {
+    seed = seed + 0x6d2b79f5 | 0;
+    let value = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    value = value + Math.imul(value ^ value >>> 7, 61 | value) ^ value;
+    return ((value ^ value >>> 14) >>> 0) % limit;
+  };
+  const names = Array.from({ length: 60 }, (_, index) => index % 4 ? `scene_${index}` : `scene_${index} detail_${index % 7}`);
+  let reads = 0;
+  const make = (id, copy) => { const source = ['danbooru', 'gelbooru', 'rule34'][random(3)];
+    const tags = copy?.tags || names.filter(() => !random(4));
+    return { key: `${source}:${id}`, source, id: String(id), title: `Neutral ${id}`, rating: 'g', creatorTag: copy?.creatorTag || `fixture_artist_${random(30)}`,
+      images: [`https://example.test/${id}.jpg`], contentHash: copy?.contentHash || String(id).padStart(32, '0'), tags }; };
+  const anchor = { ...make(1), tags: [...names.filter((_, index) => index % 3 === 0), 'scene'] };
+  const counted = work => ({ ...work, tags: new Proxy(work.tags, { get(target, field) { if (field === Symbol.iterator) reads++; return target[field]; } }) });
+  let fast = [], slow = [], pages = [];
+  for (let page = 0; page < 14; page++) {
+    const incoming = Array.from({ length: 24 }, (_, index) => { const id = 100 + page * 24 + index;
+      return make(id, page && index % 5 === 0 ? pages[random(pages.length)] : index === 7 && page === 5 ? anchor : null); });
+    pages.push(...incoming);
+    reads = 0;
+    fast = merge(logic)(anchor, fast, page < 13 ? incoming : incoming.map(counted));
+    slow = merge(full)(anchor, slow, structuredClone(incoming));
+    assert.deepEqual(JSON.parse(JSON.stringify(fast)), JSON.parse(JSON.stringify(slow)), `page ${page + 1}`);
+    assert.equal(logic.groupWorks(fast), fast, 'rendering must reuse this grouping');
+  }
+  assert.ok(fast.length > 60 && fast.some(row => row.memberKeys.length > 1), `${fast.length} rows must include joined copies`);
+});
+
+test('loaded similar works are scored from known tags until those tags change', () => {
+  let scans = 0;
+  const watch = tags => new Proxy(tags, { get(target, field) { if (field === Symbol.iterator || field === 'map') scans++; return target[field]; } });
+  const make = (id, tags) => ({ key: `danbooru:${id}`, source: 'danbooru', id: String(id), rating: 'g', creatorTag: `fixture_artist_${id}`, images: [], tags });
+  const anchor = make(1, ['forest', 'river', 'mist']);
+  const previous = logic.rankRelated(anchor, Array.from({ length: 80 }, (_, index) => make(index + 10, ['forest', `scene_${index}`])), Infinity);
+  for (const row of previous) row.tags = watch(row.tags);
+  logic.rankRelated(anchor, [make(500, ['river'])], Infinity, { previous });
+  scans = 0;
+  logic.rankRelated(anchor, [make(501, ['mist'])], Infinity, { previous });
+  assert.ok(scans < 20, `${scans} tag scans for one new work`);
+  previous[0].tags = ['forest', 'river', 'mist'];
+  assert.equal(logic.rankRelated(anchor, [make(502, ['mist'])], Infinity, { previous })[0].key, previous[0].key);
+});

@@ -37,6 +37,40 @@ internal static class SankakuFixtureTests
         catch (SankakuAccessException error) { Expect(error.LoginRequired == loginRequired, "wrong access prompt"); }
     }
 
+    private sealed class OneTimeTokens : HttpMessageHandler
+    {
+        internal readonly TaskCompletionSource Renewing = new(TaskCreationOptions.RunContinuationsAsynchronously), Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Renewals;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri!.AbsolutePath != "/auth/token")
+                return new(request.Headers.Authorization?.Parameter == "renewed" ? HttpStatusCode.OK : HttpStatusCode.Unauthorized) { Content = new StringContent("[]") };
+            var accepted = Interlocked.Increment(ref Renewals) == 1 && (await request.Content!.ReadAsStringAsync(token)).Contains("\"first\"");
+            Renewing.TrySetResult(); await Reply.Task.WaitAsync(token);
+            return accepted ? new(HttpStatusCode.OK) { Content = new StringContent("{\"access_token\":\"renewed\",\"refresh_token\":\"second\"}") }
+                : new(HttpStatusCode.Unauthorized) { Content = new StringContent("{}") };
+        }
+    }
+
+    // The site may accept a refresh token only once. Leaving the tab that happens
+    // to renew it must not lose the new one, or the next request signs the user out.
+    private static async Task CancelledRenewal()
+    {
+        using var handler = new OneTimeTokens(); using var http = new HttpClient(handler);
+        var session = new Session { Value = new("expired", "first", "user") };
+        var api = new SankakuApi(session, http);
+        using var closedTab = new CancellationTokenSource();
+        var abandoned = api.PostsAsync("", 0, "all", "recent", closedTab.Token);
+        await handler.Renewing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        closedTab.Cancel();
+        try { using var _ = await abandoned.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("A cancelled request returned a result"); }
+        catch (OperationCanceledException) { }
+        var next = api.PostsAsync("", 0, "all", "recent", default);
+        handler.Reply.SetResult();
+        using (await next.WaitAsync(TimeSpan.FromSeconds(5))) { }
+        Expect(session.Value == new SankakuSession("renewed", "second", "user") && handler.Renewals == 1, "leaving a tab during renewal lost the sign-in");
+    }
+
     private static async Task ShortSearchPages()
     {
         var handler = new Transport();
@@ -182,6 +216,7 @@ internal static class SankakuFixtureTests
         Expect(reopened.GetSankakuSession().Login == "account", "other provider settings cleared Sankaku");
         reopened.SetSankakuSession(new());
         Expect(!store.SetSankakuSession(new("stale"), "sensitive-access"), "late refresh resurrected logout");
-        Console.WriteLine("Sankaku mapping, access, refresh and encrypted persistence: PASS");
+        await CancelledRenewal();
+        Console.WriteLine("Sankaku mapping, access, refresh, cancelled renewal and encrypted persistence: PASS");
     }
 }

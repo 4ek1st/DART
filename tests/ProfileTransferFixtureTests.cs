@@ -28,6 +28,26 @@ internal static class ProfileTransferFixtureTests
             ["curation"] = new JsonObject { ["enabled"] = true } },
         ["recommendationExposureGroups"] = new JsonArray(new JsonArray("danbooru:100", "sankaku:sample100")) };
 
+    private static void DeviantArt(string directory)
+    {
+        const string token = "original:deviantart-art:900001", link = "https://www.deviantart.com/neutral-artist/art/Study-900001";
+        var document = Document();
+        foreach (var collection in new[] { "likes", "history" })
+        {
+            var work = document[collection]![0]!.AsObject(); work["originalUrl"] = link; work["identityKeys"] = new JsonArray(token);
+            var member = Work("rule34", "900"); member["identityKeys"] = new JsonArray(token); work["groupMembers"] = new JsonArray(member);
+        }
+        document["viewedIdentities"]!.AsArray().Add(token);
+        Directory.CreateDirectory(directory);
+        var store = Open(directory); Import(store, document);
+        Expect(((List<string>)Store.GetMethod("GetViewedTokens")!.Invoke(store, null)!).Contains(token), "A DeviantArt publication must stay viewed");
+        // Released Android versions refuse the whole file over one unknown identity.
+        var exported = Export(store);
+        Expect(!exported.ToJsonString().Contains("deviantart-art", StringComparison.Ordinal), "Exports must stay readable by released Android versions");
+        Expect(exported["likes"]![0]!["originalUrl"]!.GetValue<string>() == link && exported["likes"]![0]!["groupMembers"]!.AsArray().Count == 1,
+            "The original link restores the identity after an import");
+    }
+
     internal static void Run()
     {
         var root = Path.Combine(Path.GetTempPath(), "DART-transfer-fixture-" + Guid.NewGuid().ToString("N"));
@@ -46,6 +66,10 @@ internal static class ProfileTransferFixtureTests
             var repeat = Import(store, Document());
             Expect(!repeat["changed"]!.GetValue<bool>() && repeat["added"]!.AsObject().All(entry => entry.Value!.GetValue<int>() == 0), "Repeated import must be an exact no-op");
             Expect(Same(snapshot, Snapshot(root)), "Repeated imports must not rewrite profile files");
+            DeviantArt(Path.Combine(root, "deviantart"));
+            UnportableRecords(Path.Combine(root, "unportable"));
+            MergedLimits(Path.Combine(root, "limits"));
+            ActivityDuringImport(Path.Combine(root, "activity"));
             var alias = Document(); alias["likes"] = new JsonArray(Work("sankaku", "mirror100", new string('a', 32)));
             var duplicate = Import(store, alias);
             Expect(duplicate["added"]!["likes"]!.GetValue<int>() == 0 && Export(store)["likes"]!.AsArray().Count == 1 &&
@@ -116,6 +140,117 @@ internal static class ProfileTransferFixtureTests
         }
         finally { Directory.Delete(root, true); }
     }
+    // The format is shared with released Android versions, up to 0.1.16. They refuse
+    // the whole file over one value they do not know, so the check repeats their rules.
+    private static void ExpectReadableByAndroid(JsonObject document)
+    {
+        bool Artist(JsonNode? id) => System.Text.RegularExpressions.Regex.IsMatch(id!.GetValue<string>(), @"^[\p{L}\p{Nd}_\-.() ]{1,100}$");
+        bool Identity(JsonNode? value) => System.Text.RegularExpressions.Regex.IsMatch(value!.GetValue<string>(),
+            "^(?:key:(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9]{1,100}|hash:[a-fA-F0-9]{32}|group:(?:media:[a-fA-F0-9]{64}|pixiv:[0-9]{5,12}|(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9:_-]{1,180})|original:(?:x-status:[0-9]{5,25}|discord-attachment:[0-9]{5,25}:[0-9]{5,25}))$");
+        foreach (var author in document["follows"]!.AsArray().Concat(document["preferences"]!["hiddenAuthors"]?.AsArray() ?? []))
+            Expect(Artist(author!["artistId"]) && author["name"]!.GetValue<string>().Length <= 160, "Android refuses this artist: " + author.ToJsonString());
+        var works = new[] { "likes", "bookmarks", "history" }.SelectMany(name => document[name]!.AsArray()).ToArray();
+        foreach (var token in document["viewedIdentities"]!.AsArray().Concat(works.SelectMany(work => work!["identityKeys"]!.AsArray())))
+            Expect(Identity(token), "Android refuses this identity: " + token);
+        Expect(document["viewedIdentities"]!.AsArray().Count <= 200_000 && document["follows"]!.AsArray().Count <= 2000, "Android refuses longer lists");
+        Expect(JsonNode.DeepEquals(Parse(document.ToJsonString())["likes"], document["likes"]), "The exported file must pass the strict import check");
+    }
+
+    private static void MergedLimits(string root)
+    {
+        static JsonArray Names(string prefix, int count) => new(Enumerable.Range(0, count).Select(index => (JsonNode)JsonValue.Create(prefix + index)!).ToArray());
+        var store = (LocalStore)Open(root);
+        foreach (var name in Names("local_", 60)) store.SetFavoriteTag(name!.GetValue<string>(), true);
+        var phone = Document(); phone["favoriteTags"] = Names("phone_", 60);
+        phone["favoriteTags"]!.AsArray().Add("local_5");
+        var result = Import(store, phone);
+        Expect(result["added"]!["likes"]!.GetValue<int>() == 1 && result["added"]!["favoriteTags"]!.GetValue<int>() == 40 &&
+            result["limited"]!["favoriteTags"]!.GetValue<int>() == 20, "Too many favorite tags must not refuse the works; the rest must be reported: " + result.ToJsonString());
+        Expect(store.GetFavoriteTags().Count == 100 && store.GetFavoriteTags().Contains("local_59") && store.GetFavoriteTags().Contains("phone_39"),
+            "The existing favorite tags and the first imported ones must be kept");
+        Expect(Import(store, Document())["limited"]!["favoriteTags"]!.GetValue<int>() == 1 && Import(Open(root + "-empty"), Document())["limited"]!.AsObject().Count == 0,
+            "Only a real shortage must be reported");
+    }
+
+    private static void ActivityDuringImport(string root)
+    {
+        var store = (LocalStore)Open(root);
+        store.UpdateClientStateJson("{\"clientWriter\":\"neutral\",\"clientRevision\":1}");
+        var large = Document();
+        large["likes"] = new JsonArray(Enumerable.Range(1, 1500).Select(id => (JsonNode)Work("danbooru", id.ToString(), id.ToString("x32"))).ToArray());
+        // A large import outlasts the short wait for a file held by another program. Shorten
+        // that wait instead of importing for seconds; everything here is one process.
+        var attempts = Store.GetField("fileLockAttempts", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var importing = Task.Factory.StartNew(() => Import(store, large), TaskCreationOptions.LongRunning);
+        var written = new List<string>(); var overlapped = 0;
+        bool Held()
+        {
+            try { using var free = new FileStream(Path.Combine(root, "viewed-identities.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); return false; }
+            catch (IOException) { return true; }
+        }
+        while (!importing.IsCompleted && !Held()) Thread.Sleep(5);
+        attempts.SetValue(null, 1);
+        try
+        {
+            for (var id = 1; !importing.IsCompleted || written.Count == 0; id++)
+            {
+                var held = !importing.IsCompleted;
+                store.AddViewedTokens(["key:rule34:" + id]); written.Add("key:rule34:" + id);
+                store.UpdateClientStateJson("{\"clientWriter\":\"neutral\",\"clientRevision\":" + (id + 1) + "}");
+                _ = store.GetViewedTokens(); _ = store.GetClientStateJson();
+                if (held && importing.IsCompleted) overlapped++;
+            }
+        }
+        finally { attempts.SetValue(null, 50); }
+        Expect(importing.GetAwaiter().GetResult()["added"]!["likes"]!.GetValue<int>() == 1500 && overlapped > 0, "The import and the activity must overlap");
+        var viewed = store.GetViewedTokens().ToHashSet();
+        Expect(written.All(viewed.Contains) && viewed.Contains("key:gelbooru:300"), "Works opened during an import must stay viewed next to the imported ones");
+    }
+
+    private static void UnportableRecords(string root)
+    {
+        (JsonObject Document, string Report) Skipping(object store)
+        {
+            var report = new ProfileExportReport();
+            var document = ((LocalStore)store).ExportProfileTransfer(report);
+            ExpectReadableByAndroid(document);
+            return (document, JsonSerializer.Serialize(report, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        }
+        var store = (LocalStore)Open(root); Import(store, Document());
+        Expect(Skipping(store).Report == "{\"unreadable\":{},\"overLimit\":{}}", "A portable profile must not report anything");
+        foreach (var name in new[] { "neutral!_artist", "o'neutral", "neutral+co", "plain_artist" })
+            store.SetHiddenAuthor(new() { Source = "artist", ArtistId = name, Name = name == "plain_artist" ? new string('n', 180) : name }, true);
+        store.ToggleFollow(new() { Source = "danbooru", ArtistId = "neutral+co", Name = "Neutral Co" });
+        store.SetFavoriteTag("neutral_favorite", true);
+        store.AddViewedTokens(["group:pixiv:9876", "group:unknown", "key:danbooru:77"]);
+        var old = JsonSerializer.Deserialize<CatalogItem>(Work("danbooru", "500").ToJsonString(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        old.PixivGroupKey = "pixiv:9876"; old.MemberKeys = ["danbooru:500", "retired:12"];
+        store.ToggleLike(old);
+        var state = JsonNode.Parse(File.ReadAllText(Path.Combine(root, "client-state-v4.json")))!.AsObject();
+        state["recent"]!.AsArray().Add(new JsonObject { ["source"] = "danbooru", ["id"] = "not a number" });
+        File.WriteAllText(Path.Combine(root, "client-state-v4.json"), state.ToJsonString());
+
+        var (exported, report) = Skipping(store);
+        Expect(report == "{\"unreadable\":{\"follows\":1,\"hiddenAuthors\":3,\"history\":1,\"viewedIdentities\":2},\"overLimit\":{}}", "Every left-out record must be counted: " + report);
+        Expect(exported["preferences"]!["hiddenAuthors"]!.AsArray().Single()!["name"]!.GetValue<string>().Length == 160, "A long display name must not cost the hidden author");
+        Expect(exported["likes"]!.AsArray().Any(work => work!["key"]!.GetValue<string>() == "danbooru:500" && work["memberKeys"]!.AsArray().Count == 1),
+            "A work must still move without the alias of a retired source");
+        Expect(exported["viewedIdentities"]!.AsArray().Any(value => value!.GetValue<string>() == "key:danbooru:77") && exported["favoriteTags"]!.AsArray().Count == 2,
+            "Portable records around the skipped ones must stay");
+
+        // The oldest viewed marks give way to the shared limit; the profile itself keeps them all.
+        store.AddViewedTokens(Enumerable.Range(0, 200_000).Select(id => "key:rule34:" + id).ToList());
+        (exported, report) = Skipping(store);
+        var viewed = exported["viewedIdentities"]!.AsArray();
+        Expect(viewed.Count == 200_000 && viewed[^1]!.GetValue<string>() == "key:rule34:199999" && !viewed.Any(value => value!.GetValue<string>() == "key:danbooru:77"),
+            "The newest viewed marks must fit the limit");
+        Expect(System.Text.RegularExpressions.Regex.IsMatch(report, "\"overLimit\":\\{\"viewedIdentities\":[1-9][0-9]*\\}"), "Marks over the limit must be counted: " + report);
+        Expect(store.GetViewedTokens().Contains("key:danbooru:77"), "Exporting must not change the profile");
+
+        // An imported file is not the user's own profile: it stays all or nothing.
+        var foreign = Document(); foreign["viewedIdentities"] = new JsonArray("group:pixiv:9876"); ExpectFailure(() => Parse(foreign.ToJsonString()));
+    }
+
     private static Dictionary<string, byte[]> Snapshot(string root) => Directory.EnumerateFiles(root, "*", SearchOption.TopDirectoryOnly)
         .Where(path => !path.EndsWith(".lock")).ToDictionary(path => Path.GetFileName(path)!, File.ReadAllBytes);
     private static bool Same(Dictionary<string, byte[]> before, Dictionary<string, byte[]> after) => before.Count == after.Count && before.All(entry => after.TryGetValue(entry.Key, out var bytes) && bytes.SequenceEqual(entry.Value));

@@ -83,6 +83,7 @@ Expect(offered.Available && offered.Verified && offered.Version == "0.2.3", "ver
 network.Binary = "wrong bytes";
 try { await updater.PrepareAsync(default); throw new Exception("bad internet download accepted"); }
 catch (InvalidOperationException) { }
+Expect(!Directory.EnumerateFileSystemEntries(Path.Combine(installation, "staging")).Any(), "a refused download stayed in the installation folder");
 Expect(installed.Current().BuildId == secondManifest.BuildId, "failed download replaced active release");
 network.Binary = "network build";
 var prepared = await updater.PrepareAsync(default);
@@ -93,6 +94,45 @@ updater.InstallationFailed(); // The fixture does not start the native launcher.
 network.Envelope = networkEnvelope.Replace("signature", "invalidSignature");
 Expect(!(await updater.CheckAsync(true, default)).Available, "invalid remote signature exposed install action");
 Console.WriteLine("Repository boundary, verified network discovery, corrupted download rejection and explicit activation: PASS");
+
+// Downloads are removed only when no installation can still need them.
+var staged = UpdateInstallation("staging");
+var cleanClock = new UpdateClock(DateTimeOffset.UtcNow);
+var cleaner = new UpdateService(staged, client, cleanClock);
+string Stage(string name, string? candidate, TimeSpan age, string file = "DART.Windows.exe")
+{
+    var entry = Path.Combine(staged, "staging", name); Directory.CreateDirectory(entry);
+    File.WriteAllText(Path.Combine(entry, file), "partial download");
+    if (candidate is not null)
+        foreach (var source in Directory.GetFiles(candidate)) File.Copy(source, Path.Combine(entry, Path.GetFileName(source)), true);
+    foreach (var path in Directory.GetFiles(entry)) File.SetLastWriteTimeUtc(path, DateTime.UtcNow - age);
+    Directory.SetLastWriteTimeUtc(entry, DateTime.UtcNow - age);
+    return entry;
+}
+static string Id() => Guid.NewGuid().ToString("N");
+var day = TimeSpan.FromHours(25); var fresh = TimeSpan.FromMinutes(5);
+var third = Candidate("third build", 6, "0.2.4", [secondManifest.BuildId]);
+var releases = Directory.GetFiles(Path.Combine(staged, "releases"), "*", SearchOption.AllDirectories).ToDictionary(path => path, ReleaseProtocol.FileHash);
+string[] finished = [Stage(Id(), second, fresh), Stage(Id(), first, fresh), Stage(Id(), null, day), Stage(Id(), third, day), Stage("activation-" + Id(), null, day, "DART.exe")];
+string[] needed = [Stage(Id(), third, fresh), Stage(Id(), null, fresh), Stage("activation-" + Id(), null, fresh, "DART.exe"),
+    Stage("owner-notes", null, day), Stage(Id(), null, day, "unknown.txt")];
+var outside = Path.Combine(folder, "outside"); Directory.CreateDirectory(outside); File.WriteAllText(Path.Combine(outside, "DART.Windows.exe"), "not ours");
+cleaner.CleanStaging();
+Expect(finished.All(path => !Directory.Exists(path)), "a finished or abandoned download was kept");
+Expect(needed.All(Directory.Exists), "a download that may still be installed, or an unknown folder, was removed");
+Expect(releases.All(entry => ReleaseProtocol.FileHash(entry.Key) == entry.Value) && new Installation(staged).Current().Sequence == 4, "cleaning touched an installed release");
+new Installation(staged).Activate(needed[0]); // The kept download is still complete.
+// Once it is the active release its download is finished, and another process may be reading a file.
+using (new FileStream(Path.Combine(needed[1], "DART.Windows.exe"), FileMode.Open, FileAccess.Read, FileShare.Read))
+{
+    cleanClock.Advance(day); cleaner.CleanStaging();
+    Expect(!Directory.Exists(needed[0]) && File.Exists(Path.Combine(needed[1], "DART.Windows.exe")), "cleaning failed on a file in use");
+}
+cleaner.CleanStaging(); Expect(!Directory.Exists(needed[1]), "an entry in use earlier was not removed later");
+File.WriteAllText(Path.Combine(staged, "active-release.bin"), "damaged receipt");
+var unknown = Stage(Id(), second, day); cleaner.CleanStaging();
+Expect(Directory.Exists(unknown) && File.Exists(Path.Combine(outside, "DART.Windows.exe")), "cleaning must stop when the installed version is unknown");
+Console.WriteLine("Finished and abandoned downloads are removed; pending, unknown and installed files are kept: PASS");
 
 // Public discovery must not inherit GitHub API quota or a legacy API pause.
 // The signed manifest is the primary route; only private sources need API assets.

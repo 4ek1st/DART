@@ -5,22 +5,23 @@ const vm = require('node:vm');
 const CatalogLogic = require('../wwwroot/catalog-logic.js');
 const source = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8').replace(/\r\n/g, '\n');
 
-function fixture(history = []) {
+function fixture(history = [], favoriteTags = []) {
   const input = { value: 'fixture_tag', focus() { document.activeElement = input; } };
   const popover = { hidden: true, children: [], _html: '',
     set innerHTML(value) { this._html = value; this.children = value.trim() ? [{}] : []; },
     get innerHTML() { return this._html; } };
-  const events = {}, requests = [], timers = new Map(); let timerId = 0;
+  const events = {}, requests = [], drafts = [], timers = new Map(); let timerId = 0;
   const document = { activeElement: input,
     addEventListener(type, handler) { (events[type] ||= []).push(handler); },
     getElementById() { return { focus() {} }; } };
   const context = { CatalogLogic, AbortController, searchInput: input, popover, document,
-    favoriteTags: [], getSearchHistory: () => history, escapeHtml: String,
+    favoriteTags, getSearchHistory: () => history, escapeHtml: String,
     names: { rule34: 'Rule34', sankaku: 'Sankaku' },
     tabListPanel: { hidden: true }, tabContextMenu: { hidden: true },
     handleSelectedTagEnter: () => false, hideTabPanels() {},
     setTimeout(callback) { timers.set(++timerId, callback); return timerId; },
     clearTimeout(id) { timers.delete(id); },
+    rememberSearchDraft: () => drafts.push(input.value),
     request(url, options) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })); } };
   const begin = source.indexOf('function activeTagTerm()');
   const end = source.indexOf("\npopover.addEventListener('click'", begin);
@@ -30,7 +31,7 @@ function fixture(history = []) {
   const controls = vm.runInNewContext(`let tagSuggestions = [], tagSuggestionTerm = '', tagSuggestionController, tagSuggestionTimer;\n` +
     source.slice(begin, end) + '\n' + source.slice(keyBegin, keyEnd) +
     '\n({ show: showPopover, hide: hidePopover })', context);
-  return { input, popover, document, requests, events, ...controls,
+  return { input, popover, document, requests, events, drafts, ...controls,
     fire() { const [id, callback] = [...timers].at(-1); timers.delete(id); return callback(); },
     escape() { for (const callback of events.keydown || []) callback({ key: 'Escape', preventDefault() {} }); } };
 }
@@ -74,6 +75,42 @@ test('Escape on another control does not focus an invisible abandoned search', (
   const f = fixture(); f.input.value = 'f'; f.show();
   const otherControl = {}; f.document.activeElement = otherControl; f.escape();
   assert.equal(f.document.activeElement, otherControl);
+});
+
+// The browser clears a search field on an unhandled Escape and reports it as
+// typing; focusing the field opens the list again.
+function pressEscape(f) {
+  let handled = false;
+  f.input.focus = () => { if (f.document.activeElement !== f.input) { f.document.activeElement = f.input; f.show(); } };
+  for (const callback of f.events.keydown) callback({ key: 'Escape', preventDefault() { handled = true; } });
+  if (!handled && f.document.activeElement === f.input && f.input.value) { f.input.value = ''; f.show(); }
+}
+
+test('the first Escape closes the search list and keeps the typed text, the next one clears it', () => {
+  const f = fixture(['fixture_tag']); f.show(); assert.equal(f.popover.hidden, false);
+  pressEscape(f);
+  assert.deepEqual([f.popover.hidden, f.input.value], [true, 'fixture_tag']);
+  pressEscape(f);
+  assert.deepEqual([f.popover.hidden, f.input.value, f.drafts], [true, '', ['']], 'the history must not open by itself');
+});
+
+test('Escape on a suggestion closes the list at once and returns to the typed text', () => {
+  const f = fixture(['fixture_tag']); f.show(); f.document.activeElement = {};
+  pressEscape(f);
+  assert.deepEqual([f.popover.hidden, f.input.value], [true, 'fixture_tag']);
+  assert.equal(f.document.activeElement, f.input);
+});
+
+test('favorite tags are offered only when one matches the typed text', () => {
+  const f = fixture([], ['alpha', 'beta']);
+  f.input.value = 'zzzz'; f.show();
+  assert.equal(f.popover.hidden, true, 'a lone heading is not a suggestion');
+  f.input.value = 'al'; f.show();
+  assert.equal(f.popover.hidden, false);
+  assert.match(f.popover.innerHTML, /Избранные теги.*data-query="alpha"/);
+  assert.doesNotMatch(f.popover.innerHTML, /data-query="beta"/);
+  f.input.value = ''; f.show();
+  assert.match(f.popover.innerHTML, /data-query="alpha".*data-query="beta"/);
 });
 
 test('a stale response cannot replace the suggestions for a newer search term', async () => {

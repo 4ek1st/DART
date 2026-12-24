@@ -41,6 +41,12 @@ test('drafts follow their owning tab and expire when its committed query changes
   f.tabs[0].query = 'watercolor'; f.render(); assert.equal(f.input.value, 'watercolor');
 });
 
+test('clearing the search box with Escape is remembered as an unsent draft', () => {
+  const f = fixture(); f.render();
+  f.input.value = ''; vm.runInContext('rememberSearchDraft()', f.context); f.render();
+  assert.equal(f.input.value, '', 'the committed query must not come back on the next redraw');
+});
+
 test('submitting normalizes and clears an existing target draft; background search leaves current input alone', () => {
   const f = fixture(), stored = new Map(); f.render(); f.type('draft');
   Object.assign(f.context, { CatalogLogic: { normalizeSearch: value => value.trim() },

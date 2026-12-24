@@ -61,3 +61,22 @@ test('duplicate relationships restore safely and do not equate uninspected image
   assert.equal(index.entries().length, 1);
   assert.equal(uniqueImages([a, b, 'https://example.test/c.png'], index, url => url, () => null).length, 2);
 });
+
+test('images already found different are not compared pixel by pixel again', () => {
+  const urls = Array.from({ length: 24 }, (_, index) => `https://example.test/variant-${index}.png`);
+  let reads = 0;
+  // One background with a repainted patch: every comparison runs deep into the picture.
+  const variant = index => {
+    const { width, height, pixels } = sample();
+    pixels.fill(200, 4 * (128 * 120 + index * 4), 4 * (128 * 120 + index * 4 + 4));
+    return { width, height, get pixels() { reads++; return pixels; } };
+  };
+  const signatures = new Map(), index = createDuplicateIndex();
+  const pass = () => uniqueImages(urls, index, url => url, url => signatures.get(url));
+  for (const [at, url] of urls.entries()) { signatures.set(url, variant(at)); pass(); }
+  assert.equal(pass().length, urls.length);
+  assert(reads <= urls.length * (urls.length - 1), `${reads / 2} comparisons for ${urls.length * (urls.length - 1) / 2} pairs`);
+  // A picture decoded again has a new signature and must be judged by its own pixels.
+  signatures.set(urls[1], signatures.get(urls[0]));
+  assert.deepEqual(pass(), urls.filter(url => url !== urls[1]));
+});

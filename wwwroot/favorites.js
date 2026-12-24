@@ -191,7 +191,8 @@
     let artworkViews = null;
     let tagsLoaded = false, tagsLoading = null, collectionGeneration = 0;
     let membershipItems = null, membership = new Set();
-    const pendingArtworks = new Map();
+    const pendingArtworks = new Map(), operations = new Set();
+    let outdated = false;
     const currentArtworkSaves = () => [...pendingArtworks.values()].filter(generation => generation === collectionGeneration).length;
     const t = value => deps.t?.(value) || value;
     function cancelPreviewJob() {
@@ -319,10 +320,18 @@
       changed();
       const result = artworkSaving.then(async () => {
         try {
-          const saved = await request('/api/favorite-artworks', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          const reply = await request('/api/favorite-artworks', { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ item, favorite }) });
+          if (generation !== collectionGeneration) return true;
           // Other optimistic operations are reconciled by their later serialized replies.
-          if (generation === collectionGeneration && currentArtworkSaves() === 1) { artworks = saved; artworkLoaded = true; }
+          const last = currentArtworkSaves() === 1;
+          if (!Array.isArray(reply?.removed)) { if (last) { artworks = reply; artworkLoaded = true; } return true; }
+          // The list already shows this change. Keep every other work as the same
+          // object, so nothing about it has to be read again, and store the saved
+          // copy of this one. A different total means an earlier change was missed.
+          const removed = new Set(reply.removed);
+          artworks = artworks.flatMap(saved => saved === item ? reply.added ? [reply.added] : [] : removed.has(saved.key) ? [] : [saved]);
+          outdated = last && artworks.length !== reply.count;
           return true;
         } catch {
           if (generation !== collectionGeneration) return false;
@@ -333,10 +342,22 @@
           toast('Could not save Favorite. Please try again.'); return false;
         } finally {
           pendingArtworks.delete(item.key); artworkRevision++; changed();
-          if (generation !== collectionGeneration && !pendingArtworks.size && !disposed) void loadArtworks(true);
+          if ((outdated || generation !== collectionGeneration) && !pendingArtworks.size && !disposed) { outdated = false; void loadArtworks(true); }
         }
       });
-      artworkSaving = result.catch(() => {}); return result;
+      artworkSaving = result.catch(() => {}); return track(result);
+    }
+    function track(operation) {
+      operations.add(operation);
+      const done = () => operations.delete(operation);
+      operation.then(done, done);
+      return operation;
+    }
+    // True once every queued star and tag is saved; false when one of them failed.
+    async function settled() {
+      let saved = true;
+      while (operations.size) saved = (await Promise.all(operations)).every(Boolean) && saved;
+      return saved;
     }
     async function load(tab, force = false, { collections: refreshCollections = force } = {}) {
       if (disposed) return;
@@ -391,19 +412,20 @@
           const merged = new Set(tags);
           for (const [other, state] of optimistic) state ? merged.add(other) : merged.delete(other);
           setTags([...merged]); tagsLoaded = true; mark(); return true;
-        } catch {
+        } catch (error) {
           optimistic.delete(tag);
           if (generation !== collectionGeneration) return false;
           manualRevision++;
           if (previousKind) lastKinds[tag] = previousKind; else delete lastKinds[tag];
           setTags(was ? [...new Set([...getTags(), tag])] : getTags().filter(value => value !== tag));
-          toast('Could not save Favorite. Please try again.'); return false;
+          toast(error?.status === 409 ? 'You can keep up to 100 favorite tags and characters. Remove one first.' :
+            'Could not save Favorite. Please try again.'); return false;
         } finally {
           pending.delete(tag); changed();
           if (generation !== collectionGeneration && !disposed) void loadTags(true);
         }
       });
-      saving = result.catch(() => {}); return result;
+      saving = result.catch(() => {}); return track(result);
     }
     function enqueue(item, metadataOnly) {
       const value = slim(item); if (!value) return;
@@ -630,7 +652,7 @@
       }
       return false;
     }
-    return { load, render, handle, add, toggle, cards, invalidate: mark, invalidateCollections, invalidateArtworkViews, loadTags, loadArtworks, toggleArtwork, isArtworkFavorite, outboxSnapshot, restoreOutbox,
+    return { load, render, handle, add, toggle, settled, cards, invalidate: mark, invalidateCollections, invalidateArtworkViews, loadTags, loadArtworks, toggleArtwork, isArtworkFavorite, outboxSnapshot, restoreOutbox,
       artworks:()=>artworks, isArtworkPending: item => pendingArtworks.has(item?.key),
       record: item => enqueue(item, false), metadata: item => enqueue(item, true), flush,
       dispose() { disposed = true; cancelPreviewJob(); if (timer !== null) unschedule(timer); timer = null; } };

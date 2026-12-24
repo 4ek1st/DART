@@ -5,10 +5,22 @@ using System.Text.RegularExpressions;
 
 namespace ArtCatalog;
 
+/// <summary>Records of the user's own profile that the shared format cannot hold, so an export can name them.</summary>
+internal sealed class ProfileExportReport
+{
+    public SortedDictionary<string, int> Unreadable { get; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, int> OverLimit { get; } = new(StringComparer.Ordinal);
+    internal bool Complete => Unreadable.Count == 0 && OverLimit.Count == 0;
+    internal static void Add(SortedDictionary<string, int> counts, string collection, int count)
+    { if (count > 0) counts[collection] = counts.GetValueOrDefault(collection) + count; }
+}
+
 /// <summary>A portable allowlisted document, independent of either device's profile layout.</summary>
 internal static class ProfileTransfer
 {
     internal const int MaxBytes = 20 * 1024 * 1024;
+    private const string TooLarge = "Profile file exceeds 20 MB.";
+    internal static bool ExceedsLimit(Exception error) => error is InvalidDataException && error.Message == TooLarge;
     // Indentation can push an otherwise valid portable profile past the shared byte limit.
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = false };
     private static readonly Regex WorkKey = new("^(danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9]{1,100}$", RegexOptions.CultureInvariant);
@@ -17,7 +29,7 @@ internal static class ProfileTransfer
 
     internal static JsonObject Parse(string raw)
     {
-        if (Encoding.UTF8.GetByteCount(raw) > MaxBytes) throw new InvalidDataException("Profile file exceeds 20 MB.");
+        if (Encoding.UTF8.GetByteCount(raw) > MaxBytes) throw new InvalidDataException(TooLarge);
         var parsed = JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { MaxDepth = 32 })
             ?? throw new InvalidDataException("Choose a DART profile JSON file.");
         return Normalize(parsed);
@@ -25,9 +37,64 @@ internal static class ProfileTransfer
 
     // Local snapshots contain provider/cache metadata that is stripped below. Apply the
     // portable byte limit to the cleaned document; untrusted input still enters via Parse.
-    internal static JsonObject NormalizeTrustedSnapshot(JsonObject snapshot, JsonObject? savedLibrary = null) => Normalize(snapshot, savedLibrary);
+    // One value the format cannot hold must not keep the rest of the profile from moving:
+    // such records are left out and counted in the report. Imported files stay strict.
+    internal static JsonObject NormalizeTrustedSnapshot(JsonObject snapshot, JsonObject? savedLibrary = null, ProfileExportReport? report = null)
+    {
+        var result = Normalize(snapshot, savedLibrary, report ?? new());
+        foreach (var work in Collections.SelectMany(collection => result[collection]!.AsArray()))
+        {
+            DropUnportableIdentities(work!["identityKeys"]!.AsArray());
+            foreach (var member in work["groupMembers"]!.AsArray()) DropUnportableIdentities(member!["identityKeys"]!.AsArray());
+        }
+        DropUnportableIdentities(result["viewedIdentities"]!.AsArray());
+        return result;
+    }
 
-    private static JsonObject Normalize(JsonNode parsed, JsonObject? savedLibrary = null)
+    // Android up to 0.1.16 rejects a whole file over one identity it does not know.
+    // Every work keeps its original link, which rebuilds this one after an import.
+    private static void DropUnportableIdentities(JsonArray identities)
+    {
+        for (var index = identities.Count - 1; index >= 0; index--)
+            if (identities[index]!.GetValue<string>().StartsWith("original:deviantart-art:", StringComparison.Ordinal)) identities.RemoveAt(index);
+    }
+
+    private static JsonArray Records(IEnumerable<JsonNode?> values, string collection, ProfileExportReport? report, Func<JsonNode?, JsonNode> clean)
+    {
+        var result = new JsonArray();
+        foreach (var value in values)
+            try { result.Add(clean(value)); }
+            catch (Exception error) when (report is not null && !ExceedsLimit(error) &&
+                error is InvalidDataException or InvalidOperationException or FormatException)
+            { ProfileExportReport.Add(report.Unreadable, collection, 1); }
+        return result;
+    }
+
+    // Lists keep their newest entries at one end; only that end survives a limit.
+    private static JsonArray Bounded(JsonObject source, string key, int limit, ProfileExportReport? report, bool newestFirst = false)
+    {
+        if (report is null || source[key] is not JsonArray values || values.Count <= limit) return Array(source, key, limit);
+        ProfileExportReport.Add(report.OverLimit, key, values.Count - limit);
+        return new JsonArray((newestFirst ? values.Take(limit) : values.TakeLast(limit)).Select(value => value?.DeepClone()).ToArray());
+    }
+
+    private static JsonArray Tokens(JsonObject source, string key, int count, int length, Func<string, bool> valid, ProfileExportReport? report)
+    {
+        if (report is null || source[key] is not JsonArray values) return Strings(source, key, count, length, valid);
+        var kept = new List<string>(); var known = new HashSet<string>(StringComparer.Ordinal); var unreadable = 0;
+        foreach (var value in values)
+            if (value is not JsonValue text || !text.TryGetValue<string>(out var token) || token.Length > length || !valid(token)) unreadable++;
+            else if (known.Add(token)) kept.Add(token);
+        ProfileExportReport.Add(report.Unreadable, key, unreadable);
+        ProfileExportReport.Add(report.OverLimit, key, kept.Count - count);
+        return new JsonArray(kept.TakeLast(count).Select(token => (JsonNode)JsonValue.Create(token)!).ToArray());
+    }
+
+    // Identity evidence inside a kept record is optional: the record itself still moves.
+    private static JsonArray Evidence(JsonObject source, string key, int count, int length, Func<string, bool> valid, bool trusted) =>
+        Tokens(source, key, count, length, valid, trusted ? new() : null);
+
+    private static JsonObject Normalize(JsonNode parsed, JsonObject? savedLibrary = null, ProfileExportReport? report = null)
     {
         var legacyArray = parsed as JsonArray;
         var source = parsed as JsonObject ?? (legacyArray is not null ? new JsonObject { ["bookmarks"] = legacyArray.DeepClone() } :
@@ -51,31 +118,29 @@ internal static class ProfileTransfer
         {
             var items = Array(collection is "likes" or "bookmarks" ? savedLibrary ?? source : source, collection, 100000); total += items.Count;
             if (total > 100000) throw new InvalidDataException("Too many saved works in the profile.");
-            var cleaned = new JsonArray();
-            foreach (var item in items)
+            result[collection] = Records(items, collection, report, item =>
             {
-                var work = CleanWork(Object(item), 0);
+                var work = CleanWork(Object(item), 0, report is not null);
                 work.WriteTo(measure, Json); measure.Flush(); measure.Reset(workBytes);
-                cleaned.Add(work);
-            }
-            result[collection] = cleaned;
+                return work;
+            });
         }
         if (mobile && Number(source, "version") == 1 && !source.ContainsKey("likes"))
             result["likes"] = result["bookmarks"]!.DeepClone();
-        result["viewedIdentities"] = Strings(source, "viewedIdentities", 200000, 250, ValidIdentity);
-        result["favoriteTags"] = Strings(source, "favoriteTags", 100, 100, ValidTag);
-        result["recommendationTags"] = CleanRecommendationTags(source["recommendationTags"]);
-        result["follows"] = new JsonArray(Array(source, "follows", 2000).Select(value => (JsonNode)CleanFollow(Object(value), mobile)).ToArray());
-        if (source["preferences"] is not null) result["preferences"] = CleanPreferences(Object(source["preferences"]));
+        result["viewedIdentities"] = Tokens(source, "viewedIdentities", 200000, 250, ValidIdentity, report);
+        result["favoriteTags"] = Tokens(source, "favoriteTags", 100, 100, ValidTag, report);
+        result["recommendationTags"] = CleanRecommendationTags(source["recommendationTags"], report);
+        result["follows"] = Records(Bounded(source, "follows", 2000, report, newestFirst: true), "follows", report,
+            value => CleanFollow(Object(value), mobile, report is not null));
+        if (source["preferences"] is not null) result["preferences"] = CleanPreferences(Object(source["preferences"]), report);
         else result["preferences"] = new JsonObject();
-        var groups = new JsonArray();
-        foreach (var value in Array(source, "recommendationExposureGroups", 512))
+        result["recommendationExposureGroups"] = Records(Bounded(source, "recommendationExposureGroups", 512, report),
+            "recommendationExposureGroups", report, value =>
         {
             if (value is not JsonArray group || group.Count > 32) throw new InvalidDataException("Invalid recommendation exposure history.");
             var keys = new JsonObject { ["keys"] = group.DeepClone() };
-            groups.Add(Strings(keys, "keys", 32, 120, key => WorkKey.IsMatch(key)));
-        }
-        result["recommendationExposureGroups"] = groups;
+            return Strings(keys, "keys", 32, 120, key => WorkKey.IsMatch(key));
+        });
         ValidatePortableSize(result);
         return result;
     }
@@ -100,7 +165,7 @@ internal static class ProfileTransfer
         public override void Write(ReadOnlySpan<byte> buffer) => Add(buffer.Length);
         private void Add(int count)
         {
-            if (written + count > MaxBytes) throw new InvalidDataException("Profile file exceeds 20 MB.");
+            if (written + count > MaxBytes) throw new InvalidDataException(TooLarge);
             written += count;
         }
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
@@ -113,7 +178,7 @@ internal static class ProfileTransfer
             new KeyValuePair<string, JsonNode?>(key, JsonValue.Create(((JsonArray)document[key]!).Count))),
         new("recommendationTags", JsonValue.Create(((JsonObject)document["recommendationTags"]!).Count))]);
 
-    internal static JsonObject CleanWork(JsonObject source, int depth)
+    internal static JsonObject CleanWork(JsonObject source, int depth, bool trusted = false)
     {
         var provider = Text(source, "source", 20).ToLowerInvariant();
         var id = Text(source, "id", 100);
@@ -143,8 +208,8 @@ internal static class ProfileTransfer
         }
         foreach (var field in new[] { "tags", "allTags", "characterTags", "copyrightTags", "artistTags" })
             result[field] = Strings(source, field, 1000, 200, value => !value.Any(char.IsControl));
-        result["memberKeys"] = Strings(source, "memberKeys", 1000, 120, value => WorkKey.IsMatch(value));
-        result["identityKeys"] = Strings(source, "identityKeys", 2000, 250, ValidIdentity);
+        result["memberKeys"] = Evidence(source, "memberKeys", 1000, 120, value => WorkKey.IsMatch(value), trusted);
+        result["identityKeys"] = Evidence(source, "identityKeys", 2000, 250, ValidIdentity, trusted);
         foreach (var field in new[] { "thumbnail", "originalUrl", "sourceUrl" })
             result[field] = PortableUrl(Text(source, field, 4096), field == "thumbnail");
         var images = Array(source, "images", 100);
@@ -170,7 +235,7 @@ internal static class ProfileTransfer
         result["participants"] = participants;
         var members = Array(source, "groupMembers", 100);
         if (depth > 0 && members.Count > 0) throw new InvalidDataException("Nested artwork groups are not supported.");
-        result["groupMembers"] = new JsonArray(members.Select(member => (JsonNode)CleanWork(Object(member), depth + 1)).ToArray());
+        result["groupMembers"] = new JsonArray(members.Select(member => (JsonNode)CleanWork(Object(member), depth + 1, trusted)).ToArray());
         // Only known scalar visual evidence crosses devices. No arbitrary extension fields.
         var samples = new JsonArray();
         foreach (var value in Array(source, "visualSamples", 100))
@@ -187,7 +252,14 @@ internal static class ProfileTransfer
         return result;
     }
 
-    internal static JsonObject CleanFollow(JsonObject source, bool mobile = false)
+    // Android up to 0.1.16 refuses a whole file over any other character in an artist or account name.
+    private static bool PortableArtist(string value) => !string.IsNullOrWhiteSpace(value) &&
+        value.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' or '(' or ')' or ' ');
+
+    private static string DisplayName(JsonObject source, bool trusted) => trusted && source["name"] is JsonValue value &&
+        value.TryGetValue<string>(out var name) && name.Length > 160 ? name[..160] : Text(source, "name", 160);
+
+    internal static JsonObject CleanFollow(JsonObject source, bool mobile = false, bool trusted = false)
     {
         var provider = Text(source, "source", 20).ToLowerInvariant();
         var role = Text(source, "role", 20);
@@ -195,10 +267,10 @@ internal static class ProfileTransfer
         var id = Text(source, "artistId", 100);
         if (id.Length == 0) id = Text(source, "tag", 105).Replace("user:", "", StringComparison.Ordinal);
         id = id.Trim().Replace(' ', '_').ToLowerInvariant();
-        if (!CatalogService.ValidArtistTag(id) || role is not ("artist" or "uploader") || role == "uploader" && !CatalogState.IsSupported(provider))
+        if (!CatalogService.ValidArtistTag(id) || trusted && !PortableArtist(id) || role is not ("artist" or "uploader") || role == "uploader" && !CatalogState.IsSupported(provider))
             throw new InvalidDataException("Invalid followed artist or uploader.");
         var result = new JsonObject { ["role"] = role, ["source"] = role == "artist" ? "artist" : provider,
-            ["artistId"] = id, ["name"] = Text(source, "name", 160), ["gelbooruTag"] = Text(source, "gelbooruTag", 100),
+            ["artistId"] = id, ["name"] = DisplayName(source, trusted), ["gelbooruTag"] = Text(source, "gelbooruTag", 100),
             ["followedAt"] = IsoDate(Text(source, "followedAt", 64)) };
         var seenAt = new JsonObject(); var seenKeys = new JsonObject();
         var dates = source["seenAt"] is null ? new JsonObject() : Object(source["seenAt"]);
@@ -206,7 +278,7 @@ internal static class ProfileTransfer
         foreach (var rating in Ratings)
         {
             if (dates.ContainsKey(rating)) seenAt[rating] = IsoDate(Text(dates, rating, 64));
-            seenKeys[rating] = Strings(keys, rating, 4000, 120, value => WorkKey.IsMatch(value));
+            seenKeys[rating] = Evidence(keys, rating, 4000, 120, value => WorkKey.IsMatch(value), trusted);
         }
         if (mobile && source["seen"] is JsonArray seen)
             foreach (var rating in Ratings)
@@ -215,7 +287,7 @@ internal static class ProfileTransfer
         return result;
     }
 
-    internal static JsonObject CleanPreferences(JsonObject source)
+    internal static JsonObject CleanPreferences(JsonObject source, ProfileExportReport? report = null)
     {
         var result = new JsonObject();
         foreach (var field in new[] { "hideFurry", "hideViewedAndSaved", "hideFollowedArtists" })
@@ -234,7 +306,7 @@ internal static class ProfileTransfer
                 source = source.DeepClone().AsObject();
             if (source["excludedTags"] is JsonValue legacyText)
                 source["excludedTags"] = new JsonArray(legacyText.GetValue<string>().Split([',', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(value => (JsonNode)JsonValue.Create(value)!).ToArray());
-            result["excludedTags"] = Strings(source, "excludedTags", 1000, 100, ValidTag);
+            result["excludedTags"] = Tokens(source, "excludedTags", 1000, 100, ValidTag, report);
         }
         if (source["curation"] is not null)
         {
@@ -243,8 +315,7 @@ internal static class ProfileTransfer
                 if (curation.ContainsKey(field)) clean[field] = Boolean(curation, field);
             result["curation"] = clean;
         }
-        var hidden = new JsonArray();
-        foreach (var value in Array(source, "hiddenAuthors", 500))
+        var hidden = Records(Bounded(source, "hiddenAuthors", 500, report), "hiddenAuthors", report, value =>
         {
             JsonObject author;
             if (value is JsonValue old && old.TryGetValue<string>(out var token))
@@ -254,9 +325,10 @@ internal static class ProfileTransfer
             }
             else author = Object(value);
             var provider = Text(author, "source", 20); var id = Text(author, "artistId", 100);
-            if (provider != "artist" && !CatalogState.IsSupported(provider) || !CatalogService.ValidArtistTag(id)) throw new InvalidDataException("Invalid hidden author.");
-            hidden.Add(new JsonObject { ["source"] = provider, ["artistId"] = id, ["name"] = Text(author, "name", 160) });
-        }
+            if (provider != "artist" && !CatalogState.IsSupported(provider) || !CatalogService.ValidArtistTag(id) ||
+                report is not null && !PortableArtist(id)) throw new InvalidDataException("Invalid hidden author.");
+            return new JsonObject { ["source"] = provider, ["artistId"] = id, ["name"] = DisplayName(author, report is not null) };
+        });
         if (source.ContainsKey("hiddenAuthors")) result["hiddenAuthors"] = hidden;
         return result;
     }
@@ -273,17 +345,18 @@ internal static class ProfileTransfer
 
     internal static bool ValidIdentity(string value) => !value.Any(char.IsControl) &&
         (value.StartsWith("key:", StringComparison.Ordinal) && WorkKey.IsMatch(value[4..]) ||
-        Regex.IsMatch(value, "^(?:hash:[a-fA-F0-9]{32}|group:(?:media:[a-fA-F0-9]{64}|pixiv:[0-9]{5,12}|(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9:_-]{1,180})|original:(?:x-status:[0-9]{5,25}|discord-attachment:[0-9]{5,25}:[0-9]{5,25}))$"));
+        Regex.IsMatch(value, "^(?:hash:[a-fA-F0-9]{32}|group:(?:media:[a-fA-F0-9]{64}|pixiv:[0-9]{5,12}|(?:danbooru|gelbooru|rule34|sankaku):[a-zA-Z0-9:_-]{1,180})|original:(?:x-status:[0-9]{5,25}|deviantart-art:[0-9]{5,15}|discord-attachment:[0-9]{5,25}:[0-9]{5,25}))$"));
     internal static bool ValidTag(string value) => value.Length is > 0 and <= 100 && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl);
-    internal static JsonObject CleanRecommendationTags(JsonNode? node)
+    internal static JsonObject CleanRecommendationTags(JsonNode? node, ProfileExportReport? report = null)
     {
         var result = new JsonObject(); if (node is null) return result;
         var source = Object(node); if (source.Count > 1000) throw new InvalidDataException("Too many recommendation preferences.");
         foreach (var field in source)
         {
-            if (!ValidTag(field.Key)) throw new InvalidDataException("Invalid recommendation tag.");
             var mode = String(field.Value, 20); if (mode is not ("priority" or "disabled")) throw new InvalidDataException("Invalid recommendation preference.");
-            var normalized = Regex.Replace(Regex.Replace(field.Key.Normalize(NormalizationForm.FormKC).ToLowerInvariant(), "[_:]+", " "), "\\s+", " ").Trim();
+            var normalized = !ValidTag(field.Key) ? "" : Regex.Replace(Regex.Replace(field.Key.Normalize(NormalizationForm.FormKC).ToLowerInvariant(), "[_:]+", " "), "\\s+", " ").Trim();
+            if ((normalized.Length == 0 || normalized.Length > 100) && report is not null)
+            { ProfileExportReport.Add(report.Unreadable, "recommendationTags", 1); continue; }
             if (normalized.Length == 0 || normalized.Length > 100) throw new InvalidDataException("Invalid recommendation tag.");
             if (!result.ContainsKey(normalized)) result[normalized] = mode;
         }

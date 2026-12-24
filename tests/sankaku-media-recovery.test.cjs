@@ -56,7 +56,7 @@ test('renewed signed media also updates stored grouping evidence so regrouping c
   assert(!logic.groupWorks([renewed])[0].images.includes(full));
 });
 
-function harness({ expired = true, failDetail = false, source = 'sankaku', count = 1 } = {}) {
+function harness({ expired = true, failDetail = false, source = 'sankaku', count = 1, detail, media } = {}) {
   const item = { key: `${source}:AbC`, source, id: 'AbC', thumbnail: expired ? old : fresh,
     images: [full], memberKeys: [`${source}:AbC`, 'rule34:2'] };
   if (source !== 'sankaku') item.thumbnail = 'https://cdn.donmai.us/a.jpg';
@@ -79,10 +79,10 @@ function harness({ expired = true, failDetail = false, source = 'sankaku', count
     main, URL: FixtureURL, URLSearchParams, AbortController, AbortSignal, setTimeout, clearTimeout,
     DartResourceCache: require('../wwwroot/resource-cache.js'),
     IntersectionObserver: class { observe() {} disconnect() {} },
-    request: async url => { requests.push(url); await new Promise(r => setTimeout(r, 5));
+    request: async url => { requests.push(url); await (detail ? detail(requests.length) : new Promise(r => setTimeout(r, 5)));
       if (failDetail) throw new Error('Temporarily unavailable');
       return { key: 'sankaku:AbC', source: 'sankaku', id: 'AbC', thumbnail: refreshedUrl, images: [renewedFull] }; },
-    fetch: async url => { calls.push(url); const requested = new URL(url, 'http://local').searchParams.get('url');
+    fetch: async (url, options) => { calls.push(url); await media?.(options.signal); const requested = new URL(url, 'http://local').searchParams.get('url');
       const ok = requested === refreshedUrl;
       return { ok, blob: async () => ({ size: 10 }) }; }
   });
@@ -152,4 +152,60 @@ test('metadata queued by a page that has closed is skipped before it reaches the
 test('other catalogs keep their normal media path without a Sankaku request', async () => {
   const probe = harness({ source: 'danbooru' }); await probe.run();
   assert.equal(probe.requests.length, 0); assert.equal(probe.calls.length, 1);
+});
+
+test('an image that ran out of time is marked unavailable, while one the reader left stays unmarked', async () => {
+  // The shared cache ends a stalled download with the same AbortError as a cancelled reader.
+  const stalled = async () => { throw Object.assign(new Error('Cancelled'), { name: 'AbortError' }); };
+  const timedOut = harness({ source: 'danbooru', media: stalled }); await timedOut.run();
+  assert.equal(timedOut.images[0].failed, true, 'a card must not stay blank without a label');
+  assert.equal(timedOut.requests.length, 0);
+  const left = harness({ source: 'danbooru', media: signal => new Promise((resolve, reject) => signal.addEventListener('abort',
+    () => reject(Object.assign(new Error('Cancelled'), { name: 'AbortError' })), { once: true })) });
+  left.loader.drain(); await new Promise(resolve => setTimeout(resolve, 5));
+  for (const controller of left.loader.controllers) controller.abort();
+  await left.run();
+  assert.equal(left.images[0].failed, false);
+});
+
+test('leaving Liked releases the image slots at once while Sankaku is still answering', async () => {
+  let answer; const gate = new Promise(resolve => { answer = resolve; });
+  const probe = harness({ detail: () => gate });
+  probe.loader.drain(); await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(probe.loader.active, 1);
+  const stays = new AbortController(), other = probe.recovery.recover(probe.images, old, stays.signal);
+  for (const controller of probe.loader.controllers) controller.abort();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(probe.loader.active, 0, 'the next page must not wait for the reply');
+  answer();
+  assert.equal(await other, fresh, 'another reader still receives the shared reply');
+  assert.equal(probe.requests.length, 1);
+});
+
+test('an explicit retry asks Sankaku again, while automatic readers keep the pause after a failure', async () => {
+  let failing = true;
+  const probe = harness({ detail: async () => { if (failing) throw new Error('Temporarily unavailable'); } });
+  const signal = new AbortController().signal, recover = () => probe.recovery.recover(probe.images, old, signal);
+  assert.equal(await recover(), ''); failing = false;
+  assert.equal(await recover(), '');
+  assert.equal(probe.requests.length, 1);
+  probe.recovery.forgetFailures(probe.item);
+  assert.equal(await recover(), fresh);
+  probe.recovery.forgetFailures(probe.item); await recover();
+  assert.equal(probe.requests.length, 2, 'a good answer is still reused');
+});
+
+test('both Retry buttons of the preview forget a stored failure before trying again', () => {
+  const app = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8'), work = { key: 'sankaku:AbC' }, steps = [];
+  let click;
+  const context = vm.createContext({ quickPreviewWork: work, quickPreviewRoute: null,
+    quickPreview: { addEventListener(type, run) { click = run; }, classList: { contains: () => false },
+      querySelector: () => ({ dataset: { videoUrl: 'https://example.test/a.mp4' } }) },
+    sankakuMediaRecovery: { forgetFailures: item => steps.push(item === work ? 'forget' : 'wrong work') },
+    quickPreviewGallery: { retry: () => steps.push('gallery') }, openQuickPreview: () => steps.push('video') });
+  const start = app.indexOf("quickPreview.addEventListener('click'");
+  vm.runInContext(app.slice(start, app.indexOf("\ndocument.addEventListener('keydown'", start)), context);
+  for (const previewAction of ['gallery-retry', 'retry'])
+    click({ target: { closest: () => ({ dataset: { previewAction } }) } });
+  assert.deepEqual(steps, ['forget', 'gallery', 'forget', 'video']);
 });

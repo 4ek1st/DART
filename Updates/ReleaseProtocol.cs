@@ -38,7 +38,8 @@ internal static class ReleaseProtocol
     internal static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     internal static string FileHash(string path)
     {
-        using var file = File.OpenRead(path);
+        // The whole program is hashed at every start; small reads double that time.
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan);
         return Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant();
     }
     internal static bool IsHash(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);

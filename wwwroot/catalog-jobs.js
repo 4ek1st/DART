@@ -2,7 +2,7 @@
   'use strict';
   let worker, sequence = 0, profileSequence = 0, followSequence = 0, profile = null;
   const jobs = new Map(), groupedReplies = new Map();
-  const followOwners = new WeakMap(), followReplies = new Map();
+  const followOwners = new WeakMap(), followReplies = new Map(), followInputs = new Map();
   const groupingRevision = items => root.CatalogLogic?.groupingRevision?.(items) || 0;
   const profileRevision = items => root.CatalogLogic?.recommendationInputVersion?.(items) ?? groupingRevision(items);
   const cacheKey = value => typeof value === 'string' && value.length > 0 && value.length <= 80 ? value : '';
@@ -48,6 +48,21 @@
     const current = job.key && job.cache.get(job.key);
     if (current && current.id <= job.id && (!job.base || current.id === job.base.id)) job.cache.delete(job.key);
     if (job.profileId !== undefined && profile?.id === job.profileId) profile = null;
+    if (job.follow) followInputs.delete(job.key);
+  }
+  const followValues = follow => [follow, follow?.followedAt, follow?.seenAt, follow?.seenKeys];
+  // Provider pages settle one author at a time. Send that author's new records
+  // against the input which this worker already holds, not the whole feed.
+  function followInput(key, id, groups) {
+    const previous = followInputs.get(key);
+    const known = new Map((previous?.groups || []).map((entry, index) => [entry.group, index]));
+    const message = { key, id, ...(previous ? { base: previous.id } : {}), groups: groups.map(group => {
+      const from = known.get(group), entry = previous?.groups[from];
+      const values = followValues(group.follow);
+      return { ...(entry ? { from } : {}), ...(entry?.follow.every((value, index) => value === values[index]) ? {} : { follow: group.follow }),
+        patch: entry && root.CatalogLogic.listPatch(entry.items, group.items) || (group.items.length ? [{ items: group.items }] : []) };
+    }) };
+    return { message, sent: { id, groups: groups.map(group => ({ group, follow: followValues(group.follow), items: root.CatalogLogic.listSnapshot(group.items) })) } };
   }
   function hydrate(data, job) {
     const value = data.value, rows = job.follow ? value?.items : value;
@@ -83,7 +98,7 @@
       if (!worker) {
         worker = new Worker('/catalog-worker.js');
         const fail = () => {
-          worker?.terminate(); worker = false; profile = null; groupedReplies.clear(); followReplies.clear();
+          worker?.terminate(); worker = false; profile = null; groupedReplies.clear(); followReplies.clear(); followInputs.clear();
           for (const job of jobs.values()) job.reject(new Error('Catalog worker unavailable'));
           jobs.clear();
         };
@@ -122,14 +137,22 @@
         if (base) { cache.delete(key); cache.set(key, base); }
         const message = { id, operation, args, ...(key ? { groupingCacheKey: key } : {}),
           ...(base ? { baseReplyId: base.id } : {}) };
-        let reusedProfile = false;
+        let reusedProfile = false, input;
+        if (follow && root.CatalogLogic?.listPatch && Array.isArray(args[0])) {
+          if (attempt) followInputs.delete(key);
+          input = followInput(key, id, args[0]);
+          message.followInput = input.message; message.args = [null, ...args.slice(1)];
+        }
         if (operation === 'workAnalysis' && Array.isArray(args[0])) {
           const items = args[0], revision = profileRevision(items);
           reusedProfile = !attempt && profile?.items === items && profile.length === items.length && profile.revision === revision;
           const profileId = reusedProfile ? profile.id : ++profileSequence;
-          profile = { id: profileId, items, length: items.length, revision };
+          const patch = !attempt && !reusedProfile && root.CatalogLogic?.listPatch?.(profile?.rows, items);
+          if (patch) { message.profilePatch = patch; message.baseProfileId = profile.id; }
+          if (!reusedProfile) profile = { id: profileId, items, length: items.length, revision, rows: root.CatalogLogic?.listSnapshot?.(items) };
           message.profileId = profileId;
-          if (reusedProfile) message.args = [null, ...args.slice(1)];
+          if (reusedProfile || patch) message.args = [null, ...args.slice(1)];
+          reusedProfile ||= !!patch;
         }
         let timer, job;
         try {
@@ -139,12 +162,16 @@
             jobs.set(id, job);
             timer = setTimeout(() => { jobs.delete(id); forget(job); reject(new Error('Catalog worker timeout')); }, 15000);
             worker.postMessage(message);
+            if (input) {
+              followInputs.delete(key); followInputs.set(key, input.sent);
+              while (followInputs.size > 4) followInputs.delete(followInputs.keys().next().value);
+            }
           });
         } catch (error) {
           if (job) forget(job);
           // A stale/evicted base or profile gets one complete worker retry.
           // No sparse result is ever accepted against a different snapshot.
-          if (attempt || !worker || !(base || reusedProfile)) throw error;
+          if (attempt || !worker || !(base || reusedProfile || input?.message.base !== undefined)) throw error;
         } finally { clearTimeout(timer); jobs.delete(id); }
       }
     } catch { return fallback(); }

@@ -195,3 +195,50 @@ test('a failed image like releases the guard so another double-click can retry',
   await f.context.toggleSavedWork(f.item, 'likes', true);
   assert.deepEqual(f.methods, ['PUT']);
 });
+
+// The page's own wiring, with only the DOM operations the listeners touch.
+function wiredFixture() {
+  let time = 0, next = 0;
+  const timers = new Map(), opened = [], likes = [], tab = { kind: 'search' };
+  const surface = extra => ({ listeners: {}, ...extra,
+    addEventListener(type, run) { (this.listeners[type] ||= []).push(run); } });
+  const main = surface({ contains: () => true }), preview = surface({ open: false }), doc = surface(), win = surface();
+  const context = vm.createContext({ main, quickPreview: preview, document: doc, window: win, currentTab: () => tab,
+    DartArtworkGestures: { create: options => Gestures.create({ ...options,
+      schedule: (run, delay) => { const id = ++next; timers.set(id, { run, at: time + delay }); return id; },
+      unschedule: id => timers.delete(id) }) },
+    itemForControl: control => control.item, openDetail: item => opened.push(item.key),
+    showArtworkLikeFeedback() {}, toggleSavedWork: item => likes.push(item.key) });
+  const start = app.indexOf('const artworkImageGestures =');
+  vm.runInContext(app.slice(start, app.indexOf("\nquickPreview.addEventListener('cancel'", start)), context);
+  const fire = (node, type, event = {}) => { for (const run of node.listeners[type] || []) run(event); };
+  const card = key => ({ item: { key }, dataset: { action: 'open' }, querySelector: () => ({}),
+    matches: selector => selector === 'button', closest() { return this; } });
+  const empty = { closest: () => null };
+  const event = (target, extra) => ({ target, button: 0, detail: 1, pointerId: 1, clientX: 40, clientY: 50,
+    preventDefault() {}, stopImmediatePropagation() {}, ...extra });
+  return { opened, likes, empty, card, scroll: () => fire(main, 'scroll'),
+    press: (target, extra) => fire(doc, 'pointerdown', event(target, extra)),
+    move: extra => fire(doc, 'pointermove', event(null, extra)),
+    click: (target, extra) => fire(main, 'click', event(target, extra)),
+    advance(ms) { time += ms; for (const [id, entry] of [...timers]) if (entry.at <= time) { timers.delete(id); entry.run(); } } };
+}
+
+test('a card clicked while a scroll is finishing still opens, and opens the clicked work', () => {
+  const f = wiredFixture(), clicked = f.card('danbooru:1');
+  f.scroll(); f.press(clicked); f.scroll(); f.click(clicked);
+  for (let step = 0; step < 5; step++) { f.advance(30); f.scroll(); }
+  f.advance(300);
+  assert.deepEqual(f.opened, ['danbooru:1']);
+});
+
+test('scrolling neither hides a drag nor opens a work the pointer was not pressed on', () => {
+  const f = wiredFixture(), first = f.card('danbooru:1'), second = f.card('danbooru:2');
+  f.press(first); f.move({ clientY: 90 }); f.scroll(); f.click(first, { clientY: 90 }); f.advance(400);
+  assert.deepEqual(f.opened, [], 'A drag that scrolled is still a drag');
+  // The browser reports a press and release on different cards on their shared parent.
+  f.press(first); f.scroll(); f.click(f.empty); f.advance(400);
+  assert.deepEqual(f.opened, []);
+  f.press(first); f.click(first); f.advance(80); f.scroll(); f.press(second); f.click(second, { detail: 2 }); f.advance(400);
+  assert.deepEqual(f.likes, [], 'Two different works under one pointer are not a double click');
+});

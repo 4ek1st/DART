@@ -91,9 +91,8 @@ test('concurrent independent likes serialize confirmed publication without losin
   f.control(first); f.control(second); f.context.setSavedWorks('likes', [work(1)]); f.commits.length = 0;
   const a = f.context.toggleSavedWork(first, 'likes'), b = f.context.toggleSavedWork(second, 'likes');
   f.writes[0].resolve({ saved: true }); f.writes[1].resolve({ saved: true }); await tick();
-  assert.equal(f.tasks.length, 1); f.finish(0); await a; await tick();
-  assert.equal(f.tasks.length, 2, 'each confirmed delta needs one grouping against its current serialized snapshot');
-  f.finish(1); await b;
+  assert.equal(f.tasks.length, 1); f.finish(0); await a; await b;
+  assert.equal(f.tasks.length, 1, 'a delta against an already grouped snapshot must not send the library again');
   assert.deepEqual(Array.from(f.context.likes, item => item.key), [second.key, first.key, 'danbooru:1']);
   assert.equal(f.context.savedWorkPending.size, 0);
   assert.deepEqual(plain(Logic.groupWorks(f.context.likes)), plain(Logic.groupWorks(structuredClone(f.context.likes))));
@@ -125,8 +124,9 @@ test('a burst of independent acknowledged saves queues linear grouping work', as
   }
   for (const write of f.writes) write.resolve({ saved: true });
   await tick(); assert.equal(f.tasks.length, 1, 'only one confirmed publication owns this collection at a time');
-  for (let index = 0; index < pending.length; index++) { f.finish(index); await pending[index]; await tick(); }
-  assert.equal(f.tasks.length, pending.length); assert.equal(f.context.likes.length, 7);
+  f.finish(0); await Promise.all(pending);
+  assert.equal(f.tasks.length, 1, 'only the first save needs the complete grouping'); assert.equal(f.context.likes.length, 7);
+  assert.deepEqual(plain(Logic.groupWorks(f.context.likes)), plain(Logic.groupWorks(structuredClone(f.context.likes))));
   assert.equal(f.context.savedWorkPending.size, 0);
 });
 
@@ -200,8 +200,8 @@ test('removing a bridge uses exact grouping so remaining artwork groups can spli
   Logic.groupingEvidenceSnapshot(grouped);
   f.context.setSavedWorks('likes', old); f.control(bridge);
   const pending = f.context.toggleSavedWork(bridge, 'likes');
-  f.writes[0].resolve({ saved: false }); await tick();
-  assert.equal(f.tasks.length, 1); f.finish(0); await pending;
+  f.writes[0].resolve({ saved: false }); await pending;
+  assert.equal(f.tasks.length, 0, 'the connected works are regrouped without the library');
   assert.deepEqual(Array.from(f.context.likes, item => item.key), [left.key, right.key]);
   assert.deepEqual(plain(Logic.groupWorks(f.context.likes)), plain(Logic.groupWorks(structuredClone([left, right]))));
 });
@@ -216,9 +216,8 @@ test('a warm saved collection regroups when a new like can join an existing uplo
   f.context.setSavedWorks('likes', library);
   const pending = f.context.toggleSavedWork(added, 'likes');
   f.writes[0].resolve({ saved: true, previousRevision: 'v0', revision: 'v1' });
-  await tick();
-  f.finish(0);
   await pending;
+  assert.equal(f.tasks.length, 0, 'liking another work by a saved artist must not wait for the worker');
   const grouped = Logic.groupWorks(f.context.likes);
   assert.equal(grouped.length, 1);
   assert.deepEqual(grouped[0].memberKeys, [added.key, existing.key]);

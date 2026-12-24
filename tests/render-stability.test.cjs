@@ -149,6 +149,25 @@ for (const [before, after] of [[160, 161], [161, 160]]) {
   });
 }
 
+test('an unsaved picker choice returns to the saved option on the next redraw', () => {
+  const document = { activeElement: null };
+  const reconcile = extract('function workMemberKeys(', '\nfunction renderHome(', 'reconcileNode', {
+    Node: { ELEMENT_NODE: 1 }, document, CatalogLogic });
+  const picker = value => {
+    const select = Object.assign(new Element('select', { name: 'interfaceLanguage' }), { value });
+    for (const name of ['en', 'de']) select.insertBefore(new Element('option', { value: name, ...(name === value ? { selected: '' } : {}) }), null);
+    return select;
+  };
+  const shown = picker('en');
+  shown.value = 'de'; // The user picked it, and saving failed.
+  document.activeElement = shown; reconcile(shown, picker('en'));
+  assert.equal(shown.value, 'de', 'a focused picker is left to the user');
+  document.activeElement = null; reconcile(shown, picker('en'));
+  assert.equal(shown.value, 'en');
+  reconcile(shown, picker('de'));
+  assert.equal(shown.value, 'de');
+});
+
 test('an unchanged viewport avoids revisiting every card descendant during publication', () => {
   const harness = gridHarness(), wrapper = harness.render(84);
   harness.reconcileNode(wrapper, harness.render(84));

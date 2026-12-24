@@ -8,6 +8,7 @@ namespace ArtCatalog;
 
 public sealed record SavedWorksSnapshot(List<CatalogItem> Items, string Revision);
 public sealed record SavedWorkChange(bool Saved, string PreviousRevision, string Revision);
+public sealed record SavedGroupChange(bool Changed, string PreviousRevision, string Revision);
 public sealed record SavedWorksJsonSnapshot(ReadOnlyMemory<byte> Json, string Revision);
 
 internal sealed class SavedWorksStore
@@ -75,14 +76,8 @@ internal sealed class SavedWorksStore
         if (!identityIndexes.TryGetValue(collection, out var index) ||
             !ReferenceEquals(index.Items, items) || !index.Tokens.Equals(tokenReader))
         {
-            var keys = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-            foreach (var item in items.OfType<JsonObject>())
-                foreach (var token in tokenReader(item))
-                {
-                    if (!keys.TryGetValue(token, out var owners)) keys[token] = owners = new(StringComparer.Ordinal);
-                    owners.Add(SavedText(item, "key"));
-                }
-            index = new(items, tokenReader, keys);
+            index = new(items, tokenReader, new(StringComparer.Ordinal));
+            foreach (var item in items.OfType<JsonObject>()) AddIdentities(index, item);
             identityIndexes[collection] = index;
         }
         var matches = new HashSet<string>(StringComparer.Ordinal);
@@ -103,7 +98,16 @@ internal sealed class SavedWorksStore
     internal void WriteProfileTransferSnapshot(JsonObject snapshot) => Write(snapshot);
     internal void InvalidateProfileTransferSnapshot() => cachedState = null;
 
-    public SavedWorkChange Change(string collection, CatalogItem item, bool ensureSaved)
+    internal int Count(string collection)
+    {
+        using var fileLock = AcquireLock();
+        return ((JsonArray)Read()[collection]!).OfType<JsonObject>().Count(item => CatalogState.IsSupported(SavedText(item, "source")));
+    }
+
+    public SavedWorkChange Change(string collection, CatalogItem item, bool ensureSaved) => Change(collection, item, ensureSaved, null);
+
+    // One removal can cover several entries. The caller may ask for the key of each.
+    internal SavedWorkChange Change(string collection, CatalogItem item, bool ensureSaved, List<string>? removed)
     {
         using var fileLock = AcquireLock();
         var current = Read();
@@ -125,10 +129,36 @@ internal sealed class SavedWorksStore
         items = (JsonArray)state[collection]!;
         responseSnapshots.Remove(items);
         ownedRecordPositions.Remove(items);
+        removed?.AddRange(existing.Select(index => SavedText(items[index]!.AsObject(), "key")));
+        var identities = identityIndexes.GetValueOrDefault(collection);
+        if (identities is not null && !ReferenceEquals(identities.Items, current[collection])) identities = null;
+        var left = identities is null ? [] : existing.Select(index => IdentityEntry(identities, items[index]!.AsObject())).ToArray();
         foreach (var index in existing.Reverse()) items.RemoveAt(index);
-        if (existing.Length == 0) items.Insert(0, JsonSerializer.SerializeToNode(item, Json));
+        var added = existing.Length == 0 ? JsonSerializer.SerializeToNode(item, Json)!.AsObject() : null;
+        if (added is not null) items.Insert(0, added);
         Write(state);
+        // The saved change touches a few entries; the rest of the index stays valid for the new list.
+        if (identities is not null)
+        {
+            foreach (var (key, tokens) in left)
+                foreach (var token in tokens)
+                    if (identities.Keys.TryGetValue(token, out var owners) && owners.Remove(key) && owners.Count == 0) identities.Keys.Remove(token);
+            if (added is not null) AddIdentities(identities, added);
+            identityIndexes[collection] = identities with { Items = items };
+        }
         return new(existing.Length == 0, previousRevision, revision);
+    }
+
+    private static (string Key, string[] Tokens) IdentityEntry(IdentityIndex index, JsonObject item) =>
+        (SavedText(item, "key"), index.Tokens(item).ToArray());
+    private static void AddIdentities(IdentityIndex index, JsonObject item)
+    {
+        var (key, tokens) = IdentityEntry(index, item);
+        foreach (var token in tokens)
+        {
+            if (!index.Keys.TryGetValue(token, out var owners)) index.Keys[token] = owners = new(StringComparer.Ordinal);
+            owners.Add(key);
+        }
     }
 
     // A group representative's hash belongs only to that representative. The
@@ -202,14 +232,22 @@ internal sealed class SavedWorksStore
     internal bool RefreshOwnedMediaMetadata(CatalogItem item, Func<JsonObject, bool> update) =>
         RefreshMetadataCore(item, update, includeOwnedMedia: true);
 
-    private bool RefreshMetadataCore(CatalogItem item, Func<JsonObject, bool> update, bool includeOwnedMedia)
+    // Any number of refreshed works is one copy and one write of the library.
+    internal bool RefreshOwnedMediaMetadata(IReadOnlyCollection<CatalogItem> works, Func<CatalogItem, JsonObject, bool> update) =>
+        RefreshMetadataCore(works, update, includeOwnedMedia: true);
+
+    private bool RefreshMetadataCore(CatalogItem item, Func<JsonObject, bool> update, bool includeOwnedMedia) =>
+        RefreshMetadataCore([item], (_, saved) => update(saved), includeOwnedMedia);
+
+    private bool RefreshMetadataCore(IReadOnlyCollection<CatalogItem> works, Func<CatalogItem, JsonObject, bool> update, bool includeOwnedMedia)
     {
         using var fileLock = AcquireLock();
         var current = Read();
         JsonObject? state = null;
+        foreach (var item in works)
         foreach (var collection in new[] { "likes", "bookmarks" })
         {
-            var items = (JsonArray)current[collection]!;
+            var items = (JsonArray)(state ?? current)[collection]!;
             foreach (var index in OwnedPositions(items, item.Key))
             {
                 if (items[index] is not JsonObject saved || !(
@@ -223,7 +261,7 @@ internal sealed class SavedWorksStore
                 // existing metadata. Give the updater its own artwork copy and
                 // defer copying the complete library until a write is necessary.
                 var refreshed = saved.DeepClone().AsObject();
-                if (!update(refreshed)) continue;
+                if (!update(item, refreshed)) continue;
                 state ??= CloneState(current);
                 var updated = (JsonArray)state[collection]!;
                 responseSnapshots.Remove(updated);
@@ -240,14 +278,14 @@ internal sealed class SavedWorksStore
         return state is not null;
     }
 
-    public bool RepairGroup(CatalogItem expected, List<CatalogItem> groups)
+    public SavedGroupChange RepairGroup(CatalogItem expected, List<CatalogItem> groups)
     {
         static HashSet<string> Keys(CatalogItem item) => item.MemberKeys.Append(item.Key).ToHashSet(StringComparer.Ordinal);
         var expectedKeys = Keys(expected);
         if (groups.Count is < 1 or > 100 || !expectedKeys.SetEquals(groups.SelectMany(group => Keys(group))))
             throw new InvalidDataException("Repair must retain every saved member.");
         using var fileLock = AcquireLock();
-        var state = CloneState(Read()); var changed = false;
+        var state = CloneState(Read()); var changed = false; var previousRevision = revision;
         foreach (var collection in new[] { "likes", "bookmarks" })
         {
             var items = (JsonArray)state[collection]!;
@@ -285,7 +323,7 @@ internal sealed class SavedWorksStore
             }
         }
         if (changed) Write(state);
-        return changed;
+        return new(changed, previousRevision, revision);
     }
 
     private void MigrateBookmarks()
@@ -407,9 +445,9 @@ internal sealed class SavedWorksStore
                     else property.Value.WriteTo(writer, Json);
                 }
                 writer.WriteEndObject();
+                writer.Flush(); stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(path)) File.Copy(path, path + ".bak", overwrite: true);
-            File.Move(temporary, path, overwrite: true);
+            DurableFile.Replace(temporary, path);
             Remember(state, preserveRevision);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }

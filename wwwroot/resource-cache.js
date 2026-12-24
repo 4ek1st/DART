@@ -7,7 +7,7 @@
   function create({ load, key = value => value, size = () => 1, keep = () => true,
     ttl = 60000, maxEntries = 80, maxBytes = 8 * 1024 * 1024,
     concurrency = 6, foregroundReserve = 0, backgroundConcurrency = concurrency,
-    group = () => [], groupConcurrency = Infinity,
+    group = () => [], groupConcurrency = Infinity, groupLimits = {},
     timeout = 20000, grace = 250, now = Date.now }) {
     const cache = new Map(), pending = new Map(), queue = [], running = new Set(), groups = new Map();
     const reserve = Math.min(Math.max(0, foregroundReserve), Math.max(0, concurrency - 1));
@@ -36,7 +36,7 @@
               (candidate.priority < 2 && active >= concurrency - reserve ||
                candidate.priority === 0 && background >= backgroundConcurrency ||
                candidate.groups.some(value => (groups.get(value) || 0) >=
-                 groupConcurrency + (candidate.priority === 2 ? reserve : 0)))) continue;
+                 (groupLimits[value] ?? groupConcurrency) + (candidate.priority === 2 ? reserve : 0)))) continue;
           if (position < 0 || candidate.priority > queue[position].priority) position = index;
         }
         if (position < 0) return;
@@ -138,12 +138,15 @@
   // Catalog JSON and image bodies share the browser's HTTP/1 connection pool.
   // Keep one lane outside this budget for a native video element, and preserve
   // priority adoption when a cache loader has already queued its transport.
+  // Provider replies can take seconds, so together they leave one ordinary lane
+  // to thumbnails.
   function createTransport({ concurrency = 5, foregroundReserve = 1,
-    backgroundConcurrency = 2, maxQueued = 64, timeout = 90000, groupConcurrency = 2 } = {}) {
+    backgroundConcurrency = 2, maxQueued = 64, timeout = 90000, groupConcurrency = 2,
+    groupLimits = { catalog: 3 } } = {}) {
     const queue = create({ load: (task, signal, scheduling) => task.load(signal, scheduling),
       key: task => task, keep: () => false, maxEntries: 0, maxBytes: 0,
       concurrency, foregroundReserve, backgroundConcurrency, timeout, grace: 0,
-      group: task => task.groups, groupConcurrency });
+      group: task => task.groups, groupConcurrency, groupLimits });
     return {
       run(load, signal, options = {}) {
         if (signal?.aborted) return Promise.reject(cancelled());
@@ -151,7 +154,7 @@
         const values = Array.isArray(options.group) ? options.group : [options.group];
         const groups = [...new Set(values.filter(value => typeof value === 'string' && value.length > 0))];
         const canStart = groups.every(value => (stats.groups.get(value) || 0) <
-          groupConcurrency + (options.priority === 'foreground' ? foregroundReserve : 0)) &&
+          (groupLimits[value] ?? groupConcurrency) + (options.priority === 'foreground' ? foregroundReserve : 0)) &&
           (options.priority === 'foreground' ? stats.active < concurrency :
           options.priority !== 'background' && stats.active < concurrency - foregroundReserve);
         if (stats.queued >= maxQueued && !canStart)

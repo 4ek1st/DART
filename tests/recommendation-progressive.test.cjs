@@ -241,3 +241,25 @@ test('a rejected rank aborts before a queued publication can commit its cards or
   assert.equal(f.tab.items.length, 0);
   assert(f.streams().every(stream => stream.nextPage === 0), 'only committed page cursors may advance');
 });
+
+test('thumbnails learned during ranking repeat it once instead of holding finished cards back', async () => {
+  const f = fixture(call => ({ items: [work(`${call.sources[0]}:${call.page * 10 + 1}`, call.sources[0])], errors: {}, hasMoreSources: [] }));
+  await f.loadRecommendations(f.tab);
+  f.tab.items = [work('danbooru:900'), work('danbooru:901')];
+  for (const stream of f.streams()) { stream.sources = ['danbooru']; stream.nextPage = 5; }
+  f.tab.selectedSources = ['danbooru']; f.tab.hasMore = true;
+  let ranks = 0;
+  f.context.mergeRecommendationsAsync = async (...args) => {
+    ranks++;
+    await new Promise(setImmediate);
+    // Decoding never stops while the user scrolls.
+    logic.invalidateGrouping(f.tab.items);
+    assert.ok(ranks < 12, 'the ranking restarts without an end');
+    return logic.mergeRecommendations(...args);
+  };
+  const published = f.publications.length;
+  await f.loadRecommendations(f.tab, true);
+  const rounds = f.publications.length - published;
+  assert.ok(f.tab.items.length > 2);
+  assert.ok(ranks <= rounds * 2, `${ranks} rankings for ${rounds} publications`);
+});

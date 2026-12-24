@@ -19,6 +19,12 @@ Space preview and fullscreen. Hover samples remain silent. Manual mute changes
 remain effective in the current player, including ordinary rerenders and signed
 URL renewal. Opening another video reapplies the saved default.
 
+An artwork page with several videos loads and plays only those on screen. A
+player that is scrolled away pauses and continues from the same position when it
+returns. With sound enabled only one of them starts by itself at a time; a player
+in native fullscreen or picture-in-picture goes on. A page with a single video
+keeps playing it while the page is scrolled.
+
 ## Verification
 
 - `node --test --test-concurrency=1 tests/*.test.cjs` (expand the glob in PowerShell).

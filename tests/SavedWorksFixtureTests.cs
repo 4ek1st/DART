@@ -263,9 +263,19 @@ internal static class SavedWorksFixtureTests
             "Unknown saved fields survive splitting");
         Expect(Directory.GetFiles(Path.Combine(directory, "migration-backups"), "saved-works-before-grouping-*.json")
             .Any(file => File.ReadAllBytes(file).SequenceEqual(before)), "Repair retains a byte-identical backup before the first write");
+        var known = ((LocalStore)store).GetSavedWorksSnapshot("likes").Revision;
+        var refused = ((LocalStore)store).ChangeSavedGroup(combined, [first, second]);
+        Expect(!refused.Changed && refused.PreviousRevision == known && refused.Revision == known, "A refused repair must report the unchanged revision");
         var after = File.ReadAllBytes(library);
         Expect(!(bool)repair.Invoke(store, [combined, new List<CatalogItem> { first, second }])! && File.ReadAllBytes(library).SequenceEqual(after),
             "A stale repair cannot replace a group already changed by another window");
+        var other = new CatalogItem { Key = "danbooru:5", Source = "danbooru", Id = "5", MemberKeys = ["danbooru:5", "gelbooru:6"], Images = [first.Images[0]] };
+        Toggle(store, "Like", other); known = ((LocalStore)store).GetSavedWorksSnapshot("likes").Revision;
+        var changed = ((LocalStore)store).ChangeSavedGroup(other, [new() { Key = other.Key, Source = other.Source, Id = "5", Images = other.Images },
+            new() { Key = "gelbooru:6", Source = "gelbooru", Id = "6", Images = second.Images }]);
+        Expect(changed.Changed && changed.PreviousRevision == known && changed.Revision != known &&
+            changed.Revision == ((LocalStore)store).GetSavedWorksSnapshot("likes").Revision, "A repair must report the revision it replaced, as a like does");
+        Toggle(store, "Like", new() { Key = other.Key, Source = other.Source, Id = "5", MemberKeys = other.MemberKeys });
         Toggle(store, "Like", first); Toggle(store, "Like", second);
         repair.Invoke(store, [combined, new List<CatalogItem> { first, second }]);
         Expect(Read(store, "Likes").Count == 0, "A delayed repair must never resurrect works the user unliked");

@@ -107,6 +107,43 @@ internal static class FavoritesFixtureTests
             "Reusing parsed logs must retain fresh manual classifications");
     }
 
+    // Past days no longer change, so a newly opened work must not read them again.
+    private static void FinishedDays(string root)
+    {
+        var directory = Path.Combine(root, "finished-days");
+        var logs = Path.Combine(directory, "favorite-activity-v1"); Directory.CreateDirectory(logs);
+        string Log(int day) => Path.Combine(logs, Now.AddDays(-day).ToString("yyyy-MM-dd") + ".jsonl");
+        for (var day = 1; day <= 6; day++)
+            File.WriteAllText(Log(day), ActivityLine(Work("danbooru", (14000 + day).ToString(), day.ToString("x32")), Now.AddDays(-day)) + "\n" + (day == 6 ? "{broken line\n" : ""));
+        var store = Open(directory);
+        Record(store, Now, (Work("danbooru", "14100", new string('a', 32)), false));
+        Expect(Snapshot(store)["totalWorks"]!.GetValue<int>() == 7, "Every day of the window must count");
+        var held = Enumerable.Range(1, 6).Select(day => new FileStream(Log(day), FileMode.Open, FileAccess.ReadWrite, FileShare.None)).ToList();
+        try
+        {
+            for (var view = 1; view <= 3; view++)
+            {
+                // The shared cache of one screen lasts seconds; browsing between two visits lasts longer.
+                var later = Now.AddMinutes(view * 3);
+                Record(store, later, (Work("danbooru", (14100 + view).ToString(), (100 + view).ToString("x32")), false));
+                var summary = Snapshot(store, view == 2 ? "general" : "all", later);
+                Expect(summary["totalWorks"]!.GetValue<int>() == 7 + view && summary["incomplete"]!.GetValue<bool>(),
+                    "A new view must join the finished days, including their damaged-line warning");
+            }
+        }
+        finally { foreach (var file in held) file.Dispose(); }
+        var current = Now.AddMinutes(10);
+        Expect(JsonNode.DeepEquals(Snapshot(store, at: current), Snapshot(Open(directory), at: current)), "Reused days must give exactly the same statistics as reading them");
+        // Another program, or a restored backup, may still change or remove a past day.
+        File.AppendAllText(Log(2), ActivityLine(Work("danbooru", "14200", new string('b', 32)), Now.AddDays(-2)) + "\n"); File.Delete(Log(3));
+        File.WriteAllText(Log(4) + ".limited", "");
+        Expect(JsonNode.DeepEquals(Snapshot(store, at: current), Snapshot(Open(directory), at: current)) && Snapshot(store, at: current)["totalWorks"]!.GetValue<int>() == 10,
+            "A changed or removed day must not come from memory");
+        // Days leave the window without a write.
+        var month = Now.AddDays(28).AddHours(1);
+        Expect(JsonNode.DeepEquals(Snapshot(store, at: month), Snapshot(Open(directory), at: month)) && Snapshot(store, at: month)["totalWorks"]!.GetValue<int>() == 5, "Old days must leave the 30-day window");
+    }
+
     internal static void Run()
     {
         Expect(Store.GetMethod("RecordFavoriteActivity") is not null, "Favorites activity method is missing");
@@ -255,6 +292,7 @@ internal static class FavoritesFixtureTests
             Expect(Snapshot(unicode)["totalWorks"]!.GetValue<int>() == 5, "Valid compact Unicode batches must not fail after private filtering metadata expands");
             ConcurrentSummary(root);
             SharedRecordWindow(root);
+            FinishedDays(root);
             Console.WriteLine("Favorites: dated views, mirrors, metadata, rating, restart, damaged-tail recovery and manual choices PASS");
         }
         finally

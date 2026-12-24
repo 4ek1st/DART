@@ -185,6 +185,9 @@ internal sealed partial class CatalogService(LocalStore store)
     private static readonly DanbooruRequestClient DanbooruApi = new(Api);
     private static readonly Rule34RequestClient Rule34Api = new(Api);
     private static readonly Rule34RequestClient Rule34Web = new(Api);
+    // Typing has its own spacing: a suggestion must neither delay nor pause a real search.
+    private static readonly Rule34RequestClient Rule34Suggestions = new(Api);
+    private static readonly TimeSpan SuggestionDeadline = TimeSpan.FromSeconds(1);
     private static readonly HttpClient Images = CreateClient(allowRedirect: false);
     private readonly GelbooruSearchAliases gelbooruAliases = new(Api);
     private static readonly string[] AllSources = CatalogState.Sources;
@@ -211,6 +214,7 @@ internal sealed partial class CatalogService(LocalStore store)
         tagCache.Clear();
         Rule34Api.ClearCache();
         Rule34Web.ClearCache();
+        Rule34Suggestions.ClearCache();
         DanbooruApi.ClearCache();
     }
 
@@ -418,7 +422,25 @@ internal sealed partial class CatalogService(LocalStore store)
         if (!string.IsNullOrWhiteSpace(credentials.UserId) &&
             !string.IsNullOrWhiteSpace(credentials.ApiKey))
             tasks.Add(Fetch("gelbooru", token => GetGelbooruTagsAsync(query, credentials, token)));
-        var groups = await Task.WhenAll(tasks);
+        // One slow site must not hold back the others. Its late answer still completes the cached list.
+        var complete = Task.WhenAll(tasks);
+        var deadline = Task.Delay(SuggestionDeadline, cancellationToken);
+        await Task.WhenAny(complete, deadline);
+        while (!complete.IsCompleted && !tasks.Any(task => task.IsCompletedSuccessfully && task.Result.Tags.Count > 0))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.WhenAny(tasks.Where(task => !task.IsCompleted));
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (complete.IsCompleted) return MergeTagSuggestions(query, await complete, tasks.Count);
+        _ = complete.ContinueWith(all => MergeTagSuggestions(query, all.Result, tasks.Count), CancellationToken.None,
+            TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return MergeTagSuggestions(query, tasks.Where(task => task.IsCompletedSuccessfully).Select(task => task.Result).ToArray(), tasks.Count);
+    }
+
+    private List<TagSuggestion> MergeTagSuggestions(string query,
+        (string Source, List<(string Name, int Count)> Tags, bool Success)[] groups, int asked)
+    {
         var merged = new Dictionary<string, TagSuggestion>(StringComparer.OrdinalIgnoreCase);
         foreach (var (source, tags, _) in groups)
             foreach (var (name, count) in tags)
@@ -437,8 +459,9 @@ internal sealed partial class CatalogService(LocalStore store)
             .ThenByDescending(tag => tag.Count).Take(12).ToList();
         if (tagCache.Count > 100)
             foreach (var key in tagCache.Keys.Take(25)) tagCache.TryRemove(key, out _);
-        if (groups.All(group => group.Success))
-            tagCache[query] = (DateTimeOffset.UtcNow.AddMinutes(3), result);
+        // A missing site gets another chance soon, but not with every key press.
+        var full = groups.Length == asked && groups.All(group => group.Success);
+        tagCache[query] = (DateTimeOffset.UtcNow + (full ? TimeSpan.FromMinutes(3) : TimeSpan.FromSeconds(20)), result);
         return result;
     }
 
@@ -463,7 +486,7 @@ internal sealed partial class CatalogService(LocalStore store)
         var root = json.RootElement;
         if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("tag", out var tags))
             root = tags;
-        return ReadTags(root, "name", "count");
+        return ReadTags(root, "name", "count").Select(tag => (WebUtility.HtmlDecode(tag.Name), tag.Count)).ToList();
     }
 
     private async Task TryEnrichArtistTagsAsync(IEnumerable<CatalogItem> items,
@@ -532,9 +555,9 @@ internal sealed partial class CatalogService(LocalStore store)
                 var artists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (root.ValueKind == JsonValueKind.Array)
                     foreach (var tag in root.EnumerateArray())
-                        if (String(tag, "type") == "1") artists.Add(String(tag, "name"));
+                        if (String(tag, "type") == "1") artists.Add(GelbooruText(tag, "name"));
                 else if (root.ValueKind == JsonValueKind.Object && String(root, "type") == "1")
-                    artists.Add(String(root, "name"));
+                    artists.Add(GelbooruText(root, "name"));
                 var expiry = DateTimeOffset.UtcNow.AddHours(12);
                 foreach (var name in names)
                     artistTagCache[name] = (expiry, artists.Contains(name));
@@ -606,8 +629,9 @@ internal sealed partial class CatalogService(LocalStore store)
     private static async Task<List<(string Name, int Count)>> GetRule34TagsAsync(
         string query, CancellationToken cancellationToken)
     {
-        using var json = await GetJsonAsync("https://api.rule34.xxx/autocomplete.php?q=" +
-            Uri.EscapeDataString(query), cancellationToken);
+        if (Rule34Api.RetryAt is { } paused) throw new Rule34RequestException("Rule34 is paused.", paused);
+        using var json = JsonDocument.Parse(await Rule34Suggestions.GetStringAsync("https://api.rule34.xxx/autocomplete.php?q=" +
+            Uri.EscapeDataString(query), "application/json", cancellationToken));
         if (json.RootElement.ValueKind != JsonValueKind.Array) return [];
         return json.RootElement.EnumerateArray().Where(tag => tag.ValueKind == JsonValueKind.Object)
             .Select(tag =>
@@ -933,7 +957,7 @@ internal sealed partial class CatalogService(LocalStore store)
                 .Items.FirstOrDefault();
             if (item is not null)
             {
-                await TryEnrichArtistTagsAsync([item], cancellationToken);
+                // One lookup classifies artists, characters and series together.
                 var (characters, copyrights) = await GetGelbooruTagCategoriesAsync(item, cancellationToken);
                 ApplyCharacterTags(item, characters);
                 ApplyCopyrightTags(item, copyrights);
@@ -981,31 +1005,37 @@ internal sealed partial class CatalogService(LocalStore store)
         var credentials = store.GetGelbooruCredentials();
         if (string.IsNullOrWhiteSpace(credentials.UserId) ||
             string.IsNullOrWhiteSpace(credentials.ApiKey)) return ([], []);
-        var result = new List<string>();
-        var copyrights = new List<string>();
-        var artists = new List<string>();
+        var batches = item.Tags.Chunk(60).ToArray();
+        var found = new (List<string> Characters, List<string> Copyrights, List<string> Artists)[batches.Length];
         try
         {
-            foreach (var names in item.Tags.Chunk(60))
+            await Parallel.ForEachAsync(Enumerable.Range(0, batches.Length),
+                new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = cancellationToken }, async (index, token) =>
             {
+                var names = batches[index];
                 var uri = "https://gelbooru.com/index.php?page=dapi&s=tag&q=index&json=1&limit=200" +
                     "&names=" + Uri.EscapeDataString(string.Join(' ', names)) +
                     "&user_id=" + Uri.EscapeDataString(credentials.UserId) +
                     "&api_key=" + Uri.EscapeDataString(credentials.ApiKey);
-                using var json = await GetJsonAsync(uri, cancellationToken);
-                result.AddRange(ExtractGelbooruCharacterTags(json.RootElement, item.Tags));
-                copyrights.AddRange(ExtractGelbooruTags(json.RootElement, item.Tags, "3"));
-                artists.AddRange(ExtractGelbooruTags(json.RootElement, item.Tags, "1"));
-            }
+                using var json = await GetJsonAsync(uri, token);
+                var artists = ExtractGelbooruTags(json.RootElement, item.Tags, "1");
+                found[index] = (ExtractGelbooruCharacterTags(json.RootElement, item.Tags),
+                    ExtractGelbooruTags(json.RootElement, item.Tags, "3"), artists);
+                var expiry = DateTimeOffset.UtcNow.AddHours(12);
+                foreach (var name in names)
+                    artistTagCache[name] = (expiry, artists.Contains(name, StringComparer.OrdinalIgnoreCase));
+            });
         }
-        catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException or JsonException) &&
+        catch (Exception ex) when ((ex is HttpRequestException or OperationCanceledException or JsonException) &&
                                    !cancellationToken.IsCancellationRequested)
         {
             // Missing category metadata must not hide an otherwise valid post.
         }
-        if (artists.Count > 0) CatalogCredits.Apply(item, artists);
-        return (result.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-            copyrights.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
+        var known = item.Tags.Where(tag => artistTagCache.TryGetValue(tag, out var cached) &&
+            cached.IsArtist && cached.Expires > DateTimeOffset.UtcNow);
+        CatalogCredits.Apply(item, found.SelectMany(batch => batch.Artists ?? []).Concat(known));
+        return (found.SelectMany(batch => batch.Characters ?? []).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            found.SelectMany(batch => batch.Copyrights ?? []).Distinct(StringComparer.OrdinalIgnoreCase).ToList());
     }
 
     private static List<string> ExtractGelbooruCharacterTags(JsonElement root,
@@ -1019,7 +1049,7 @@ internal sealed partial class CatalogService(LocalStore store)
         if (root.ValueKind != JsonValueKind.Array) return [];
         var available = availableTags.ToHashSet(StringComparer.OrdinalIgnoreCase);
         return root.EnumerateArray().Where(tag => String(tag, "type") == category)
-            .Select(tag => String(tag, "name"))
+            .Select(tag => GelbooruText(tag, "name"))
             .Where(name => available.Contains(name)).Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -1126,8 +1156,10 @@ internal sealed partial class CatalogService(LocalStore store)
         return null;
     }
 
+    // Catalog tags may contain punctuation, but ':', '*' and '~' change the query itself.
     public static bool ValidArtistTag(string value) => value.Length is > 0 and <= 100 &&
-        value.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' or '(' or ')' or ' ');
+        value.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' or '(' or ')' or ' '
+            or '+' or '!' or '\'' or '&' or '/' or '@');
 
     public static bool IsValidFollow(FollowRequest request) =>
         CatalogState.IsSupported(request.Source) &&
@@ -1181,7 +1213,9 @@ internal sealed partial class CatalogService(LocalStore store)
             if (allowEmptyArray)
                 return ParseRule34PostsJson(await response.Content.ReadAsStringAsync(token));
             await using var stream = await response.Content.ReadAsStreamAsync(token);
-            return await JsonDocument.ParseAsync(stream, cancellationToken: token);
+            try { return await JsonDocument.ParseAsync(stream, cancellationToken: token); }
+            // A connection lost inside the body is the same failed request as one lost before it.
+            catch (IOException error) { throw new HttpRequestException(error.Message, error); }
         }
         throw new HttpRequestException("The source is temporarily unavailable.");
     }
@@ -1259,6 +1293,10 @@ internal sealed partial class CatalogService(LocalStore store)
         return item;
     }
 
+    // The site may send an apostrophe as "&#039;". Plain names pass through unchanged,
+    // so works, tag categories and suggestions compare equal in either form.
+    private static string GelbooruText(JsonElement value, string field) => WebUtility.HtmlDecode(String(value, field));
+
     private static CatalogItem? MapGelbooru(JsonElement post)
     {
         var id = String(post, "id");
@@ -1267,7 +1305,7 @@ internal sealed partial class CatalogService(LocalStore store)
         if (string.IsNullOrWhiteSpace(full)) full = String(post, "file_url");
         if (ValidVideoFileUrl(String(post, "file_url"))) full = String(post, "file_url");
         if (!long.TryParse(id, out _) || !ValidImageUrl(thumbnail)) return null;
-        var tags = String(post, "tags").Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        var tags = GelbooruText(post, "tags").Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
         var source = String(post, "source");
         var pixivGroupKey = PixivGroupKey(source);
         var parentId = String(post, "parent_id");
@@ -1699,7 +1737,8 @@ internal sealed partial class CatalogService(LocalStore store)
                     return;
                 }
                 context.Response.ContentType = imageType;
-                context.Response.Headers.CacheControl = "private, max-age=3600";
+                // Media addresses name one fixed file, so the browser may reuse it after a restart.
+                context.Response.Headers.CacheControl = buffer.Length > 0 ? "private, max-age=604800" : "no-store";
                 buffer.Position = 0;
                 await buffer.CopyToAsync(context.Response.Body, context.RequestAborted);
                 return;

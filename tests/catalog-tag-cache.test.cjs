@@ -9,7 +9,7 @@ function load() {
       globalThis.normalizations++; return normalize.apply(this, args);
     };`, context);
   vm.runInContext(fs.readFileSync(require.resolve('../wwwroot/catalog-logic.js'), 'utf8'), context);
-  return { logic: context.module.exports, calls: () => context.normalizations };
+  return { logic: context.module.exports, calls: () => context.normalizations, context };
 }
 
 test('repeated filter tags reuse pure normalization, including an empty result', () => {
@@ -43,4 +43,20 @@ test('filter tag cache preserves dynamic string conversion and normalization sem
   label = 'Second-Tag';
   assert.deepEqual(Array.from(logic.normalizeExcludedTags([dynamic])), ['second tag']);
   assert.deepEqual(Array.from(logic.normalizeExcludedTags(['A:B', 'a_b', '#A-B', 'a b'])), ['a:b', 'a b']);
+});
+
+test('a library with more tags than the caches hold never searches for the oldest entry', () => {
+  const { logic, context } = load();
+  vm.runInContext(`globalThis.searches = 0;
+    const keys = Map.prototype.keys;
+    Map.prototype.keys = function () { if (this.size >= 4096) globalThis.searches++; return keys.call(this); };`, context);
+  // Repeated passes in one order miss a full cache on every tag; finding a
+  // victim gets slower with each one and froze curation for a second.
+  const tags = Array.from({ length: 40000 }, (_, index) => `neutral_${index}`);
+  for (let pass = 0; pass < 2; pass++) {
+    logic.normalizeExcludedTags(tags);
+    logic.recommendationTags(Array.from({ length: 400 }, (_, index) => ({ key: `danbooru:${index}`, source: 'danbooru',
+      id: String(index), tags: tags.slice(index * 100, index * 100 + 100) })), 6);
+  }
+  assert.equal(context.searches, 0);
 });

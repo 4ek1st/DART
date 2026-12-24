@@ -9,14 +9,19 @@ internal static class ProfileTransferEndpoints
 {
     internal static void Map(WebApplication app)
     {
-        app.MapGet("/api/profile-transfer/export", (LocalStore store) =>
+        app.MapGet("/api/profile-transfer/export", (HttpContext context, LocalStore store) =>
         {
             try
             {
-                return Results.File(JsonSerializer.SerializeToUtf8Bytes(store.ExportProfileTransfer(), ProfileTransfer.Json),
-                    "application/json", "DART-profile-" + DateTimeOffset.UtcNow.ToString("yyyy-MM-dd") + ".json");
+                var report = new ProfileExportReport();
+                var file = JsonSerializer.SerializeToUtf8Bytes(store.ExportProfileTransfer(report), ProfileTransfer.Json);
+                // The file has no place for this, and a smaller file must not look complete.
+                if (!report.Complete) context.Response.Headers["X-DART-Export-Skipped"] = JsonSerializer.Serialize(report, ProfileTransfer.Json);
+                return Results.File(file, "application/json", "DART-profile-" + DateTimeOffset.UtcNow.ToString("yyyy-MM-dd") + ".json");
             }
-            catch (Exception error) when (error is JsonException or InvalidDataException or IOException)
+            catch (InvalidDataException error)
+            { return Results.Problem(error.Message, statusCode: ProfileTransfer.ExceedsLimit(error) ? 413 : 409); }
+            catch (Exception error) when (error is JsonException or IOException)
             { return Results.Problem("Could not export the profile. Existing data has been preserved.", statusCode: 409); }
         });
         app.MapPost("/api/profile-transfer/preview", async (HttpContext context) =>
@@ -42,7 +47,10 @@ internal static class ProfileTransferEndpoints
             }
             catch (ProfileTooLargeException) { return Results.Problem("Profile file exceeds 20 MB.", statusCode: 413); }
             catch (Exception error) when (error is JsonException or InvalidDataException or FormatException or InvalidOperationException or ArgumentException or DecoderFallbackException)
-            { return Results.Problem("The profile could not be merged. Existing data has been preserved.", statusCode: 400); }
+            {
+                return Results.Problem(error is InvalidDataException ? error.Message.TrimEnd('.') + ". Nothing was imported." :
+                    "The profile could not be merged. Existing data has been preserved.", statusCode: 400);
+            }
             catch (IOException) { return Results.Problem("The profile could not be saved. A verified local backup has been kept.", statusCode: 409); }
         });
     }

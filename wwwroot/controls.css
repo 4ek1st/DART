@@ -98,7 +98,6 @@
   .card > .card-art { transition: transform 160ms ease-out; }
   .card:not(.favorite-dragging):has(> .card-art:hover) { position: relative; z-index: 2; }
   .card:not(.favorite-dragging) > .card-art:not(.failed):not(:has(.failed)):has(img[data-image-url][src]):hover { transform: scale(1.035); }
-  body:has(.favorite-dragging) .card > .card-art { transform: none; }
 }
 @media (max-width: 1000px) {
   .favorites-filters { grid-template-columns: minmax(0, 1fr); }

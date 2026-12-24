@@ -116,15 +116,9 @@ internal sealed class DanbooruRequestClient
         {
             await gate.WaitAsync(token); entered = true;
             await AvailabilityAsync(work, token);
-            DateTimeOffset start;
-            lock (sync)
-            {
-                ThrowIfBlocked();
-                start = nextRequest > now() ? nextRequest : now();
-                nextRequest = start + interval;
-            }
+            var start = ReserveStart();
             if (start > now()) await Task.Delay(start - now(), token);
-            lock (sync) ThrowIfBlocked();
+            EnsureOpen();
             token.ThrowIfCancellationRequested();
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -241,6 +235,20 @@ internal sealed class DanbooruRequestClient
             return blocked;
         }
     }
+    // Keep both locks out of RunAsync. The compiler can share one slot between an
+    // inline lock and that method's exception filters; throwing inside the lock
+    // then skips its release, and every later Danbooru caller waits forever.
+    private DateTimeOffset ReserveStart()
+    {
+        lock (sync)
+        {
+            ThrowIfBlocked();
+            var start = nextRequest > now() ? nextRequest : now();
+            nextRequest = start + interval;
+            return start;
+        }
+    }
+    private void EnsureOpen() { lock (sync) ThrowIfBlocked(); }
     private void ThrowIfBlocked()
     { if (blocked is not null && blockedUntil > now()) throw blocked; }
 }

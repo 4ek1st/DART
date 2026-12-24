@@ -203,6 +203,35 @@ test('following an artist persists and viewing a rating records only shown works
   }
 });
 
+test('artists whose catalog tag contains punctuation can be followed; an export names what the phone app cannot read', async () => {
+  const directory = fs.mkdtempSync(path.join(project, 'test-data-punctuation-'));
+  let server;
+  try {
+    server = await startServer(directory);
+    const follow = artistId => fetch(server.origin + '/api/follows', { method: 'POST',
+      headers: { Origin: server.origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'danbooru', artistId, name: 'Neutral Artist' }) });
+    const names = ['neutral+co', 'neutral!', "o'neutral", 'neutral&co', 'neutral/co', 'neutral@co'];
+    for (const name of names) assert.equal((await follow(name)).status, 200, name);
+    // These characters change the meaning of a catalog query.
+    for (const name of ['user:someone_else', 'neutral*', '~neutral', 'neutral\tco'])
+      assert.equal((await follow(name)).status, 400, name);
+    const saved = await (await fetch(server.origin + '/api/follows')).json();
+    assert.deepEqual(saved.map(entry => entry.artistId).sort(), [...names].sort());
+    const exported = await fetch(server.origin + '/api/profile-transfer/export');
+    assert.equal(exported.status, 200);
+    // Android up to 0.1.16 refuses the whole file over one of these names.
+    assert.deepEqual((await exported.json()).follows, []);
+    assert.deepEqual(JSON.parse(exported.headers.get('X-DART-Export-Skipped')), { unreadable: { follows: names.length }, overLimit: {} });
+    assert.equal((await follow('neutral_artist')).status, 200);
+    const plain = await (await fetch(server.origin + '/api/profile-transfer/export')).json();
+    assert.deepEqual(plain.follows.map(entry => entry.artistId), ['neutral_artist']);
+  } finally {
+    await stopServer(server);
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('following preview cache survives a restart without changing follows or other ratings', async () => {
   const build = spawnSync('dotnet', ['build', 'ArtCatalog.csproj', '-c', 'Debug', '-v:q'],
     { cwd: project, encoding: 'utf8', windowsHide: true });
@@ -357,9 +386,10 @@ test('content preferences save separately from API credentials and survive a res
     assert.equal((await saveViewed(server.origin, ['original:unrecognized'])).status, 400);
     const savedViewed = await saveViewed(server.origin, ['key:danbooru:12',
       'hash:' + 'a'.repeat(32), 'original:x-status:123456789',
-      'original:discord-attachment:1333763634647531541:1550829244970704996']);
+      'original:discord-attachment:1333763634647531541:1550829244970704996',
+      'original:deviantart-art:900001']);
     assert.equal(savedViewed.status, 200);
-    assert.deepEqual(await savedViewed.json(), { saved: 4 });
+    assert.deepEqual(await savedViewed.json(), { saved: 5 });
     await stopServer(server);
     server = await startServer(dataDirectory);
     assert.equal((await get()).hideViewedAndSaved, true);
@@ -373,7 +403,8 @@ test('content preferences save separately from API credentials and survive a res
     assert.equal(viewedResponse.status, 200);
     assert.deepEqual(await viewedResponse.json(), ['key:danbooru:12',
       'hash:' + 'a'.repeat(32), 'original:x-status:123456789',
-      'original:discord-attachment:1333763634647531541:1550829244970704996']);
+      'original:discord-attachment:1333763634647531541:1550829244970704996',
+      'original:deviantart-art:900001']);
     const readFavorites = async () => {
       const response = await fetch(server.origin + '/api/favorite-tags');
       assert.equal(response.status, 200);

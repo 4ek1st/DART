@@ -88,6 +88,7 @@ test('the creator strip selects from all available works using the same global s
   const start = app.indexOf('function selectCreatorWorks('), end = app.indexOf('\nasync function loadRelated(', start);
   const select = vm.runInContext(app.slice(start, end) + '\nselectCreatorWorks', context);
   const items = Array.from({ length: 16 }, (_, index) => work(index + 1, index));
+  context.recommendationTagPreferences = {};
   const tab = { kind: 'detail' }, current = work(99, 0);
   const selected = select(current, items, tab);
   assert.equal(selected.length, 12);

@@ -237,6 +237,11 @@
     for (const target of autoTargets.values()) if (target.key === key) target.attempts.delete(entry.scale);
     entry.controller?.cancel();
   }
+  // A dropped result may be made again when its image returns. Failures and user
+  // cancellations keep their reservation.
+  function forgetAttempt(key, entry) {
+    if (entry.state === 'completed') autoAttempts.delete(key + '|' + entry.scale);
+  }
   function stopAutomatic() {
     autoObserver?.disconnect(); autoTargets.clear();
     if (autoListening) { root.document.removeEventListener('load', automaticLoaded, true); autoListening = false; }
@@ -338,7 +343,7 @@
     // visible viewers, never to every cached or browsed artwork.
     if (records.size > 24) for (const [oldKey, value] of records) {
       if (records.size <= 24) break;
-      if (oldKey !== key && !busy(value.state) && !overlays.has(oldKey)) records.delete(oldKey);
+      if (oldKey !== key && !busy(value.state) && !overlays.has(oldKey)) { records.delete(oldKey); forgetAttempt(oldKey, value); }
     }
     return entry.state === 'completed';
   }
@@ -410,7 +415,7 @@
     if (!routes[name]) return;
     try {
       await request('/api/upscale/' + routes[name], { method: 'POST' }); moduleError = '';
-      if (name === 'clear') { records.clear(); for (const key of overlays.keys()) removeOverlay(key); }
+      if (name === 'clear') { records.forEach((entry, key) => forgetAttempt(key, entry)); records.clear(); for (const key of overlays.keys()) removeOverlay(key); }
     } catch (error) { moduleError = messages.en[error.message] ? error.message : 'network'; paintModule(); return; }
     await refresh();
   }

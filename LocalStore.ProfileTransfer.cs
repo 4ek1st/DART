@@ -6,7 +6,9 @@ namespace ArtCatalog;
 
 internal sealed partial class LocalStore
 {
-    public JsonObject ExportProfileTransfer()
+    public JsonObject ExportProfileTransfer() => ExportProfileTransfer(new ProfileExportReport());
+
+    internal JsonObject ExportProfileTransfer(ProfileExportReport report)
     {
         JsonObject library;
         Dictionary<string, byte[]?> captured;
@@ -20,7 +22,7 @@ internal sealed partial class LocalStore
             captured = new[] { clientStateFile, followsFile, viewedFile, favoriteTagsFile,
                 recommendationPreferencesFile, contentPreferencesFile }
                 .SelectMany(path => new[] { path, path + ".bak" })
-                .ToDictionary(path => path, path => File.Exists(path) ? File.ReadAllBytes(path) : null, StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(path => path, path => DurableFile.Exists(path) ? File.ReadAllBytes(path) : null, StringComparer.OrdinalIgnoreCase);
         }
         JsonNode Read(string path, bool array)
         {
@@ -65,7 +67,7 @@ internal sealed partial class LocalStore
         };
         // Never attach/reparent the immutable library nodes or clone provider
         // caches. The shared codec reads them through its trusted snapshot view.
-        var clean = ProfileTransfer.NormalizeTrustedSnapshot(document, library);
+        var clean = ProfileTransfer.NormalizeTrustedSnapshot(document, library, report);
         clean["createdAt"] = DateTimeOffset.UtcNow.ToString("O"); clean["platform"] = "windows";
         ProfileTransfer.ValidatePortableSize(clean);
         return clean;
@@ -76,7 +78,11 @@ internal sealed partial class LocalStore
         // Revalidate even callers other than the HTTP endpoint before acquiring
         // any write lock or creating a backup.
         var document = ProfileTransfer.Parse(incoming.ToJsonString());
+        // The file locks give up after a few seconds. Viewed marks and session saves
+        // from this window queue on their own monitors, so a long import only delays them.
         lock (sync)
+        lock (viewedStateSync)
+        lock (clientStateSync)
         {
             using var libraryLock = savedWorks.AcquireProfileTransferLock();
             using var locks = AcquireTransferFileLocks();
@@ -117,9 +123,11 @@ internal sealed partial class LocalStore
             added["history"] = historyAdded; skipped["history"] = document["history"]!.AsArray().Count - historyAdded;
             added["viewedIdentities"] = viewedAdded;
             skipped["viewedIdentities"] = Math.Max(0, document["viewedIdentities"]!.AsArray().Count - viewedAdded);
-            var favoriteAdded = MergeTransferStrings(favorites, document["favoriteTags"]!.AsArray());
-            if (favorites.Count > 100) throw new InvalidDataException("The merged profile exceeds the limit of 100 favorite tags.");
-            added["favoriteTags"] = favoriteAdded; skipped["favoriteTags"] = document["favoriteTags"]!.AsArray().Count - favoriteAdded;
+            // A full list of favorite tags must not keep the works from being imported.
+            var wanted = document["favoriteTags"]!.AsArray();
+            var favoriteAdded = MergeTransferStrings(favorites, wanted, 100);
+            var favoritesLeft = wanted.Count(value => !favorites.Any(saved => JsonNode.DeepEquals(saved, value)));
+            added["favoriteTags"] = favoriteAdded; skipped["favoriteTags"] = wanted.Count - favoriteAdded;
             var recAdded = 0;
             foreach (var choice in document["recommendationTags"]!.AsObject())
             {
@@ -181,6 +189,7 @@ internal sealed partial class LocalStore
                 }
             }
             return new JsonObject { ["added"] = added, ["skipped"] = skipped, ["settingsApplied"] = applySettings,
+                ["limited"] = favoritesLeft > 0 ? new JsonObject { ["favoriteTags"] = favoritesLeft } : new JsonObject(),
                 ["backupCreated"] = changed.Length > 0, ["changed"] = changed.Length > 0 };
 
             void AddIfChanged(string path, JsonNode before, JsonNode after)
@@ -203,7 +212,7 @@ internal sealed partial class LocalStore
     { public void Dispose() { foreach (var item in held.AsEnumerable().Reverse()) item.Dispose(); } }
     private static JsonNode ReadTransferNode(string path, bool array)
     {
-        if (!File.Exists(path)) return array ? new JsonArray() : new JsonObject();
+        if (!DurableFile.Exists(path)) return array ? new JsonArray() : new JsonObject();
         foreach (var candidate in new[] { path, path + ".bak" })
         {
             if (!File.Exists(candidate)) continue;
@@ -392,12 +401,13 @@ internal sealed partial class LocalStore
         if (groupMembers.Count > 0 && !JsonNode.DeepEquals(existing["groupMembers"], groupMembers)) existing["groupMembers"] = groupMembers;
     }
 
-    private static int MergeTransferStrings(JsonArray existing, JsonArray incoming)
+    private static int MergeTransferStrings(JsonArray existing, JsonArray incoming, int limit = int.MaxValue)
     {
         var known = existing.Select(value => value!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
         var count = 0;
         foreach (var value in incoming)
-            if (value is JsonValue text && known.Add(text.GetValue<string>())) { existing.Add(text.GetValue<string>()); count++; }
+            if (existing.Count >= limit) break;
+            else if (value is JsonValue text && known.Add(text.GetValue<string>())) { existing.Add(text.GetValue<string>()); count++; }
         return count;
     }
 

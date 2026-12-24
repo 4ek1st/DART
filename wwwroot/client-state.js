@@ -16,7 +16,24 @@
     let pending = '', running, timer, lastSaved = '', notified = false, revision = 0, latest;
     let lastValue = '', latestBody = '', deferredSave;
     const writerBody = JSON.stringify(writerId);
-    const read = () => { try { return JSON.parse(storage?.getItem(key) || 'null'); } catch { return null; } };
+    const read = (name = key) => { try { return JSON.parse(storage?.getItem(name) || 'null'); } catch { return null; } };
+    // The unsaved copy outlives a restart, and so could a stale one. It counts only
+    // while it continues the state DART has on disk: written by the same session and
+    // no older, or by a session that started from exactly that state and never saved.
+    const readPending = saved => {
+      const pending = read();
+      if (saved === undefined) return pending;
+      const baseKey = 'dart-client-state-base', base = read(baseKey);
+      const from = `${saved?.clientWriter || ''}:${saved?.clientRevision || 0}`;
+      const current = !!pending && (!!pending.clientWriter && pending.clientWriter === saved?.clientWriter
+        ? pending.clientRevision >= saved.clientRevision
+        : base?.writer === pending.clientWriter && base?.from === from);
+      try {
+        storage?.setItem(baseKey, JSON.stringify({ writer: writerId, from }));
+        if (pending && !current) storage?.removeItem(key);
+      } catch { /* Storage may be unavailable. */ }
+      return current ? pending : null;
+    };
     const remember = body => { try { storage?.setItem(key, body); } catch { /* Native storage still works. */ } };
     const stage = value => {
       const data = { ...value };
@@ -81,7 +98,7 @@
       return settle(deferred, running);
     };
     return {
-      readPending: read,
+      readPending,
       save(value) {
         // Explicit close/update saves supersede a queued ordinary capture.
         const deferred = takeDeferred();

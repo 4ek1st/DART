@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -17,6 +16,15 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        var serverOnly = args.Contains("--server-only", StringComparer.OrdinalIgnoreCase);
+        var testDataDirectory = serverOnly ? Environment.GetEnvironmentVariable("ARTCATALOG_TEST_DATA_DIR") : null;
+        var dataArgument = Array.FindIndex(args, value =>
+            value.Equals("--data-dir", StringComparison.OrdinalIgnoreCase));
+        var dataDirectory = dataArgument >= 0 && dataArgument + 1 < args.Length
+            ? Path.GetFullPath(args[dataArgument + 1])
+            : testDataDirectory;
+        using var instance = serverOnly ? null : StartupProblem.Acquire(dataDirectory, ReportProblem);
+        if (!serverOnly && instance is null) return;
         var root = AppContext.BaseDirectory;
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -24,22 +32,18 @@ internal static class Program
             ContentRootPath = root,
             WebRootPath = EmbeddedFrontend.Resolve()
         });
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        var testDataDirectory = args.Contains("--server-only", StringComparer.OrdinalIgnoreCase)
-            ? Environment.GetEnvironmentVariable("ARTCATALOG_TEST_DATA_DIR") : null;
-        var dataArgument = Array.FindIndex(args, value =>
-            value.Equals("--data-dir", StringComparison.OrdinalIgnoreCase));
-        var dataDirectory = dataArgument >= 0 && dataArgument + 1 < args.Length
-            ? Path.GetFullPath(args[dataArgument + 1])
-            : testDataDirectory;
-        var store = new LocalStore(dataDirectory);
+        var profile = LocalStore.ResolveDirectory(dataDirectory);
+        LocalPort.Listen(builder.WebHost, serverOnly ? 0 : LocalPort.Read(profile));
+        // A page whose domain is re-pointed to this computer must not pass as DART's own page.
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
+        var store = serverOnly ? new LocalStore(dataDirectory) : StartupProblem.Open(dataDirectory, ReportProblem);
+        if (store is null) return;
         var captureProtection = new ScreenCaptureProtection(store);
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton(captureProtection);
         builder.Services.AddSingleton<CatalogService>();
         var upscaleRoot = UpscaleStorage.DeviceRoot(dataDirectory,
-            args.Contains("--server-only", StringComparer.OrdinalIgnoreCase),
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+            serverOnly, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
         builder.Services.AddSingleton(new UpscaleComponent(Path.Combine(upscaleRoot, "component")));
         builder.Services.AddSingleton(provider => new ImageUpscaleService(Path.Combine(upscaleRoot, "cache"),
             provider.GetRequiredService<UpscaleComponent>()));
@@ -162,7 +166,7 @@ internal static class Program
                     : await catalog.GetDetailAsync(source, id, context.RequestAborted);
                 if (item is not null)
                 {
-                    try { if (mediaOnly == "true" && source == "sankaku") store.RefreshSavedMedia(item);
+                    try { if (mediaOnly == "true" && source == "sankaku") store.QueueSavedMedia(item);
                         else store.RefreshSavedMetadata(item); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                                    System.Text.Json.JsonException)
@@ -332,7 +336,7 @@ internal static class Program
                 update.Groups.Any(item => item is null || !CatalogService.IsValidItem(item) || item.GroupMembers is null || item.GroupMembers.Count > 100 ||
                     item.GroupMembers.Any(member => member is null || member.GroupMembers is null || member.GroupMembers.Count != 0 || !CatalogService.IsValidItem(member))))
                 return Results.BadRequest();
-            try { return Results.Ok(new { changed = store.RepairSavedGroup(update.Expected, update.Groups) }); }
+            try { return Results.Ok(store.ChangeSavedGroup(update.Expected, update.Groups)); }
             catch (InvalidDataException) { return Results.BadRequest(); }
         });
 
@@ -385,7 +389,9 @@ internal static class Program
                 update.Rating is not ("general" or "explicit" or "all"))
                 return Results.BadRequest();
             store.MarkFollowsSeen(update);
-            return Results.Ok(store.GetFollows());
+            // The page has just named these works. The full list holds the history of every
+            // followed artist and would be read, sent and parsed again after each batch.
+            return Results.Ok(new { seen = true });
         });
 
         app.MapGet("/api/settings", (LocalStore store) => Results.Ok(store.GetPublicSettings()));
@@ -456,7 +462,7 @@ internal static class Program
                     !(new[] { "key:", "group:", "hash:" }.Any(prefix =>
                         token.StartsWith(prefix, StringComparison.Ordinal)) ||
                       System.Text.RegularExpressions.Regex.IsMatch(token,
-                          @"^original:(?:x-status:\d{5,25}|discord-attachment:\d{5,25}:\d{5,25})$")) ||
+                          @"^original:(?:x-status:\d{5,25}|deviantart-art:\d{5,15}|discord-attachment:\d{5,25}:\d{5,25})$")) ||
                     token.Any(char.IsControl))) return Results.BadRequest();
             store.AddViewedTokens(tokens);
             return Results.Ok(new { saved = tokens.Count });
@@ -482,14 +488,15 @@ internal static class Program
         app.MapPost("/api/content-preferences", async (HttpContext context, LocalStore store) =>
         {
             if (!IsSameOrigin(context.Request)) return Results.StatusCode(403);
-            if (context.Request.ContentLength is > 20_000) return Results.StatusCode(413);
+            // An imported phone profile may bring up to 1000 excluded tags, and the form always sends them all.
+            if (context.Request.ContentLength is > 600_000) return Results.StatusCode(413);
             ContentPreferencesUpdate? preferences;
             try { preferences = await context.Request.ReadFromJsonAsync<ContentPreferencesUpdate>(
                 context.RequestAborted); }
             catch (System.Text.Json.JsonException) { return Results.BadRequest(); }
             if (preferences?.AiMode is not ("all" or "generated" or "generated-and-assisted") ||
                 preferences.AttributionPriority is not ("creator" or "original" or "uploader") ||
-                preferences.ExcludedTags is null || preferences.ExcludedTags.Count > 100 ||
+                preferences.ExcludedTags is null || preferences.ExcludedTags.Count > 1000 ||
                 preferences.ExcludedTags.Any(tag => tag is null || tag.Length is < 1 or > 100 ||
                     tag.Any(char.IsControl))) return Results.BadRequest();
             return Results.Ok(store.UpdateContentPreferences(preferences));
@@ -529,18 +536,29 @@ internal static class Program
             .Get<IServerAddressesFeature>()?.Addresses.FirstOrDefault();
         if (address is null) throw new InvalidOperationException("Local server did not start.");
 
-        if (args.Contains("--server-only", StringComparer.OrdinalIgnoreCase))
+        if (serverOnly)
         {
             Console.WriteLine(address);
             app.WaitForShutdownAsync().GetAwaiter().GetResult();
         }
         else
         {
+            LocalPort.Remember(profile, new Uri(address).Port);
             ApplicationConfiguration.Initialize();
             ArtCatalog.Updates.ShortcutIcons.Refresh(installationRoot, Environment.ProcessPath);
-            Application.Run(new CatalogForm(address, captureProtection));
+            var form = new CatalogForm(address, captureProtection, language: store.GetContentPreferences().Language);
+            instance!.Listen(form.BringForward);
+            _ = Task.Run(app.Services.GetRequiredService<ArtCatalog.Updates.UpdateService>().CleanStaging);
+            Application.Run(form);
         }
         app.StopAsync().GetAwaiter().GetResult();
+        store.FlushSavedMedia();
+    }
+
+    private static void ReportProblem(string message)
+    {
+        Environment.ExitCode = 1;
+        MessageBox.Show(message, "DART — Discover Art", MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private static bool IsSameOrigin(HttpRequest request)
@@ -556,17 +574,25 @@ internal sealed class CatalogForm : Form
     private readonly WebView2 webView = new() { Dock = DockStyle.Fill };
     private readonly Uri home;
     private readonly string userDataDirectory;
-    private bool closeRequested, sessionFlushed;
+    private bool closeRequested, closeAllowed;
     private TaskCompletionSource<bool>? closeFlush;
+    // Native, because a stuck or crashed page cannot show the question itself.
+    internal Func<bool> ConfirmUnsavedClose { get; set; }
     protected override CreateParams CreateParams
     {
         get { var parameters = base.CreateParams; parameters.Style &= ~0x00C00000; return parameters; }
     }
 
     public CatalogForm(string address, ScreenCaptureProtection captureProtection,
-        string? webViewDataDirectory = null)
+        string? webViewDataDirectory = null, string language = "en")
     {
         captureProtection.Attach(this);
+        ConfirmUnsavedClose = () => MessageBox.Show(this, language switch
+            {
+                "ru" => "DART не удалось сохранить открытые вкладки и недавние изменения. Если закрыть программу сейчас, они могут пропасть.\n\nЗакрыть без сохранения?",
+                "de" => "DART konnte die offenen Tabs und die letzten Änderungen nicht speichern. Beim Schließen können sie verloren gehen.\n\nOhne Speichern schließen?",
+                _ => "DART could not save your open tabs and recent changes. They may be lost if you close it now.\n\nClose without saving?"
+            }, "DART — Discover Art", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         home = new Uri(address);
         userDataDirectory = webViewDataDirectory ?? Path.Combine(Environment.GetFolderPath(
             Environment.SpecialFolder.LocalApplicationData), "ArtCatalog", "WebView2");
@@ -595,6 +621,27 @@ internal sealed class CatalogForm : Form
         Resize += (_, _) => PublishWindowState();
         Controls.Add(webView);
         Shown += async (_, _) => await InitializeAsync();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+
+    // Called when DART is started again with this profile. False while there is no window to show.
+    internal bool BringForward()
+    {
+        if (!IsHandleCreated || IsDisposed) return false;
+        try
+        {
+            Invoke(() =>
+            {
+                if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9 /* SW_RESTORE keeps a maximized window maximized */);
+                Activate(); SetForegroundWindow(Handle);
+            });
+            return true;
+        }
+        catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException) { return false; }
     }
 
     private async Task InitializeAsync()
@@ -661,29 +708,27 @@ internal sealed class CatalogForm : Form
             { type = "window-state", maximized = WindowState == FormWindowState.Maximized }));
     }
 
+    // One limit covers both steps: a stuck or crashed page may never complete the script call.
+    internal static async Task<bool> SessionSavedAsync(Func<Task> requestFlush, Task<bool> reply, TimeSpan limit)
+    {
+        async Task<bool> Flush() { await requestFlush(); return await reply; }
+        try { return await Flush().WaitAsync(limit); }
+        catch (Exception error) when (error is TimeoutException or InvalidOperationException or
+            System.Runtime.InteropServices.COMException) { return false; }
+    }
+
     protected override async void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
-        if (sessionFlushed || webView.CoreWebView2 is null || e.CloseReason != CloseReason.UserClosing) return;
+        if (closeAllowed || webView.CoreWebView2 is null || e.CloseReason != CloseReason.UserClosing) return;
         e.Cancel = true;
         if (closeRequested) return;
         closeRequested = true;
-        closeFlush = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        try
-        {
-            await webView.CoreWebView2.ExecuteScriptAsync("Promise.resolve(typeof flushClientState === 'function' ? flushClientState() : true).then(saved => chrome.webview.postMessage({type:'session-flushed',saved:!!saved})).catch(() => chrome.webview.postMessage({type:'session-flushed',saved:false}))");
-            if (await closeFlush.Task.WaitAsync(TimeSpan.FromSeconds(10)))
-            {
-                sessionFlushed = true;
-                Close();
-                return;
-            }
-        }
-        catch (Exception error) when (error is TimeoutException or InvalidOperationException or
-            System.Runtime.InteropServices.COMException) { }
+        var flush = closeFlush = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        closeAllowed = await SessionSavedAsync(() => webView.CoreWebView2.ExecuteScriptAsync("Promise.resolve(typeof flushClientState === 'function' ? flushClientState() : true).then(saved => chrome.webview.postMessage({type:'session-flushed',saved:!!saved})).catch(() => chrome.webview.postMessage({type:'session-flushed',saved:false}))"),
+            flush.Task, TimeSpan.FromSeconds(10)) || ConfirmUnsavedClose();
         closeRequested = false;
-        if (!IsDisposed && webView.CoreWebView2 is not null)
-            await webView.CoreWebView2.ExecuteScriptAsync("if (typeof toast === 'function') toast('Не удалось сохранить состояние. Повторите попытку.')");
+        if (closeAllowed) Close();
     }
 
     private static void OpenExternal(string? raw)

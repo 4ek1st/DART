@@ -42,12 +42,27 @@ internal sealed partial class LocalStore
                 foreach (var token in current) writer.WriteStringValue(token);
                 foreach (var token in added) writer.WriteStringValue(token);
                 writer.WriteEndArray();
-                writer.Flush();
+                writer.Flush(); stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(viewedFile)) File.Copy(viewedFile, viewedFile + ".bak", overwrite: true);
-            File.Move(temporary, viewedFile, overwrite: true);
+            DurableFile.Replace(temporary, viewedFile);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    // Following asks for this list after every batch of works. Entries are never
+    // changed after publication: writers replace them, so readers need no copy.
+    private (DocumentVersion Stamp, List<FollowedArtist> Items)? followsSnapshot;
+    private List<FollowedArtist> ReadFollowsSnapshot()
+    {
+        if (followsSnapshot is { } cached && cached.Stamp == DocumentStamp(followsFile)) return cached.Items;
+        var items = ReadFollowsFile(followsFile); // Recovery of a damaged file may change its stamp.
+        followsSnapshot = (DocumentStamp(followsFile), items);
+        return items;
+    }
+    private void WriteFollowsSnapshot(List<FollowedArtist> items)
+    {
+        WriteAtomic(followsFile, JsonSerializer.SerializeToUtf8Bytes(items, Json));
+        followsSnapshot = (DocumentStamp(followsFile), items);
     }
 
     // The parsed node is private and never mutated after publication. All
@@ -64,7 +79,7 @@ internal sealed partial class LocalStore
         var stamp = DocumentStamp(clientStateFile);
         if (clientStateSnapshot?.Stamp == stamp) return clientStateSnapshot;
         var clean = "{}";
-        if (File.Exists(clientStateFile))
+        if (DurableFile.Exists(clientStateFile))
             try { clean = CatalogState.CleanClientState(File.ReadAllText(clientStateFile)); }
             catch (JsonException) { /* Keep the existing empty-state recovery behavior. */ }
         return clientStateSnapshot = new(stamp, clean, JsonNode.Parse(clean)!.AsObject());

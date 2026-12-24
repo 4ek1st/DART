@@ -19,6 +19,7 @@ internal static class LocalDocumentCacheFixtureTests
             History(Path.Combine(root, "history"));
             Sessions(Path.Combine(root, "sessions"));
             IndependentLocks(Path.Combine(root, "locks"));
+            Follows(Path.Combine(root, "follows"));
             Console.WriteLine("Viewed/session cache invalidation, no-op cost, failed-commit safety and independent file ownership: PASS");
         }
         finally { Directory.Delete(root, true); }
@@ -88,6 +89,43 @@ internal static class LocalDocumentCacheFixtureTests
         File.WriteAllText(Path.Combine(directory, "recommendation-tag-preferences.json.bak"), "{\"rescued\":\"priority\"}");
         exported = (JsonObject)Call(store, "ExportProfileTransfer")!;
         Expect(exported["recommendationTags"]!["rescued"]!.GetValue<string>() == "priority", "Captured export retains recommendation-preference backup recovery");
+    }
+
+    private static void Follows(string directory)
+    {
+        var store = new LocalStore(directory); var path = Path.Combine(directory, "follows.json");
+        static FollowSeenRequest Seen(string key, string rating, params string[] works) => new() { Keys = [key], Rating = rating, WorkKeys = new() { [key] = [.. works] } };
+        for (var id = 0; id < 200; id++) store.ToggleFollow(new() { Source = "danbooru", ArtistId = "artist_" + id, Name = "Artist " + id });
+        var all = store.GetFollows().Select(follow => follow.Key).ToList();
+        store.MarkFollowsSeen(new() { Keys = all, Rating = "all", WorkKeys = all.ToDictionary(key => key, _ => Enumerable.Range(0, 100).Select(id => "danbooru:" + id).ToList()) });
+        _ = store.GetFollows();
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 20; i++) Expect(store.GetFollows().Count == 200, "Reading follows lost entries");
+        var cost = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Expect(cost < 400_000, $"Unchanged follows must not be parsed again; allocated {cost} bytes");
+
+        // A reply that is still being sent must not change under its reader.
+        var published = store.GetFollows(); var first = published.Single(follow => follow.Key == "danbooru::artist_7");
+        store.MarkFollowsSeen(Seen(first.Key, "general", "danbooru:500")); store.SetGelbooruTag(first.Key, "other_name");
+        Expect(!first.SeenKeys.ContainsKey("general") && first.GelbooruTag == "" && published.Count == 200, "An earlier result changed after publication");
+        var current = store.GetFollows().Single(follow => follow.Key == first.Key);
+        Expect(current.SeenKeys["general"].SequenceEqual(["danbooru:500"]) && current.SeenKeys["all"].Count == 100 && current.GelbooruTag == "other_name", "A change of follows was lost");
+        Expect(new LocalStore(directory).GetFollows().Single(follow => follow.Key == first.Key).SeenKeys["general"].Count == 1, "A change of follows was not saved");
+
+        var stamp = File.GetLastWriteTimeUtc(path);
+        store.MarkFollowsSeen(Seen(first.Key, "general", "danbooru:500")); store.MarkFollowsSeen(Seen("danbooru::missing", "general", "danbooru:1"));
+        Expect(File.GetLastWriteTimeUtc(path) == stamp, "Works already seen must not rewrite every followed artist");
+        store.MarkFollowsSeen(Seen(first.Key, "general", Enumerable.Range(1000, 2000).Select(id => "danbooru:" + id).ToArray()));
+        var bounded = store.GetFollows().Single(follow => follow.Key == first.Key).SeenKeys["general"];
+        Expect(bounded.Count == 2000 && !bounded.Contains("danbooru:500") && bounded[^1] == "danbooru:2999", "Seen works must keep the newest 2000");
+
+        new LocalStore(directory).ToggleFollow(new() { Source = "rule34", ArtistId = "42", Name = "Uploader" });
+        Expect(store.GetFollows()[0].ArtistId == "42", "Another store's change must invalidate the cached follows");
+        File.Delete(path + ".bak"); Directory.CreateDirectory(path + ".bak");
+        try { store.ToggleFollow(new() { Source = "danbooru", ArtistId = "unsaved", Name = "Unsaved" }); throw new Exception("Expected atomic-write failure"); }
+        catch (IOException) { }
+        Expect(!store.GetFollows().Any(follow => follow.ArtistId == "unsaved"), "A failed write cannot publish an unsaved follow");
+        Directory.Delete(path + ".bak");
     }
 
     private static void IndependentLocks(string directory)

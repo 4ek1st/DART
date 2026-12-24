@@ -67,6 +67,38 @@ test('pinned preview stays open and the same artwork is not duplicated', () => {
   assert.equal(f.run('currentTab().pinned'), true);
 });
 
+const c = { key: 'rule34:3', source: 'rule34', id: '3', title: 'Three', rating: 'g' };
+const strip = f => Array.from(f.run('tabs.map(tab => [tab.item?.key || tab.kind, !!tab.pinned, !!tab.preview])'), row => Array.from(row));
+
+test('Back from a pinned artwork reopens the earlier one in the temporary tab', () => {
+  const f = fixture(); Object.assign(f.context, { a, b, c });
+  f.run('createTab("home", "Главная"); openDetail(a); main.scrollTop = 210; openDetail(b); pinTab(activeId); travel(-1);');
+  assert.equal(f.run('currentTab().item.key'), 'danbooru:1');
+  assert.equal(f.context.main.scrollTop, 210);
+  assert.deepEqual(strip(f), [['home', false, false], ['gelbooru:2', true, false], ['danbooru:1', false, true]]);
+  f.run('travel(1)');
+  assert.equal(f.run('currentTab().item.key'), 'gelbooru:2');
+  f.run('travel(-1); openDetail(c);');
+  assert.deepEqual(strip(f), [['home', false, false], ['gelbooru:2', true, false], ['rule34:3', false, true]],
+    'the pinned artwork must survive the next opened one');
+  f.run('travel(-1); travel(-1)');
+  assert.equal(f.run('currentTab().kind'), 'home');
+  assert(f.context.navigation.every(entry => f.run(`!!findTab(${entry.id})`)));
+});
+
+test('Back inside a pinned viewer still returns to artworks browsed there', () => {
+  const f = fixture(); Object.assign(f.context, { a, b, c });
+  // Arrow browsing replaces the shown artwork in place and keeps the pin.
+  f.run(`createTab("home", "Главная"); openDetail(a); pinTab(activeId);
+    for (const item of [b, c]) activate(activeId, true, { ...currentTab(), item, title: item.title });
+    travel(-1);`);
+  assert.deepEqual(strip(f), [['home', false, false], ['gelbooru:2', true, false]]);
+  f.run('travel(-1)');
+  assert.deepEqual(strip(f), [['home', false, false], ['danbooru:1', true, false]]);
+  f.run('pinTab(activeId, false); travel(1); travel(1)');
+  assert.deepEqual(strip(f), [['home', false, false], ['rule34:3', false, false]], 'unpinning covers the whole viewer');
+});
+
 test('explicit background opening keeps the feed active and marks viewing only on activation', () => {
   const f = fixture(); f.context.a = a;
   f.run('createTab("bookmarks", "Закладки"); openDetail(a, { separate: true, background: true });');
@@ -88,6 +120,26 @@ test('bulk closing preserves pinned tabs and leaves usable navigation', () => {
   assert.equal(f.context.tabs.length, 2);
   assert.equal(f.run('tabs.some(tab => tab.kind === "home" && tab.pinned)'), true);
   assert.equal(f.run('currentTab().kind'), 'bookmarks');
+});
+
+test('closing many tabs at once redraws, saves and prunes a single time', () => {
+  for (const mode of ['others', 'right']) {
+    const f = fixture(), cost = { render: 0, save: 0, prune: 0 };
+    f.run('createTab("home", "Главная"); createTab("search", "kept", { query: "kept" }); pinTab(activeId);');
+    f.run('for (let i = 0; i < 40; i++) createTab("search", "tag" + i, { query: "tag" + i });');
+    f.run('activate(tabs[0].id); activate(tabs[10].id); activate(tabs[0].id);');
+    const pending = f.context.tabs[12].searchController = new AbortController();
+    f.context.render = () => { cost.render++; };
+    f.context.saveSession = () => { cost.save++; };
+    f.context.pruneArtworkRoutes = () => { cost.prune++; };
+    f.run(`closeOtherTabs(tabs[0].id, "${mode}")`);
+    assert.deepEqual(cost, { render: 1, save: 1, prune: 1 }, mode);
+    assert.equal(pending.signal.aborted, true);
+    assert.deepEqual(Array.from(f.context.tabs, tab => tab.query || tab.kind), ['home', 'kept'], mode);
+    assert.equal(f.run('currentTab().kind'), 'home');
+    assert(f.context.navigation.every(entry => f.run(`!!findTab(${entry.id})`)));
+    assert.equal(f.run('navigation[navPosition].id'), f.run('activeId'), 'Back keeps its position');
+  }
 });
 
 test('clear all cancels pending work and persists one fresh home without changing personal storage', () => {
@@ -139,6 +191,19 @@ test('Following session restores its order choice and uint32 seed without retain
     assert.equal(f.run('currentTab().followOrder'), order);
     assert.equal(f.run('currentTab().followRandomSeed'), seed);
     assert.equal(f.run('currentTab().items.length'), 0);
+  }
+});
+
+test('Liked and Bookmarks are drawn with their works at the saved position after a restart', () => {
+  for (const [kind, collection] of [['likes', 'likes'], ['bookmarks', 'bookmarks']]) {
+    const f = fixture();
+    f.run(`createTab("${kind}", "Saved"); currentTab().scrollTop = main.scrollTop = 9000; saveSession();`);
+    f.context[collection] = [a, b];
+    f.run('tabs.length = 0; activeId = null;');
+    const drawn = [];
+    f.context.render = () => { drawn.push([f.run('currentTab().items.length'), f.run('currentTab().scrollTop')]); };
+    f.run('restoreSession();');
+    assert.deepEqual(drawn, [[2, 9000]], kind);
   }
 });
 

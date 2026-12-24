@@ -75,9 +75,12 @@ internal sealed partial class LocalStore
     private readonly object favoriteSummarySync = new();
     private long favoriteActivityRevision;
     private readonly Dictionary<string, (string Stamp, DateTimeOffset At, long Revision, FavoriteActivitySummary Summary)> favoriteSummaryCache = [];
-    private sealed record FavoriteRecordsSnapshot(string Stamp, DateTimeOffset At, DateTimeOffset NextFutureAt,
-        List<FavoriteActivityRecord> Records, bool Incomplete);
-    private FavoriteRecordsSnapshot? favoriteRecordsCache;
+    // Each day's log is decoded once and kept while its file stays the same, so a new
+    // view only costs today's log. Records are unfiltered: the 30-day window, future
+    // dates and ratings are applied on every read. Never changed after publication.
+    private sealed record FavoriteDay(string Stamp, List<FavoriteActivityRecord> Records, bool Incomplete);
+    private Dictionary<string, FavoriteDay>? favoriteDays;
+    private long favoriteDaysUsed;
     private string FavoriteActivityDirectory => Path.Combine(directory, "favorite-activity-v1");
     private string FavoriteActivityLock => Path.Combine(directory, "favorite-activity.lock");
     private string FavoriteKindsFile => Path.Combine(directory, "favorite-kinds-v1.json");
@@ -201,7 +204,8 @@ internal sealed partial class LocalStore
                 try { File.Delete(old); } catch (IOException) { /* Retry retention on a later open. */ }
             }
             Interlocked.Increment(ref favoriteActivityRevision);
-            Volatile.Write(ref favoriteRecordsCache, null);
+            // Long browsing without a visit to Favorites does not need the decoded month.
+            if (Environment.TickCount64 - Volatile.Read(ref favoriteDaysUsed) > 10 * 60 * 1000) Volatile.Write(ref favoriteDays, null);
         }
     }
 
@@ -297,21 +301,21 @@ internal sealed partial class LocalStore
         var cutoff = at.AddDays(-30);
         lock (favoriteSummarySync)
         {
-            var snapshots = new List<(Stream Stream, bool Limited)>();
+            var snapshots = new List<(string Path, string Stamp, FavoriteDay? Known, Stream? Stream, bool Limited)>();
             try
             {
                 HashSet<string> manual;
                 Dictionary<string, string> kinds;
-                string stamp, logStamp;
+                string stamp;
                 long revision;
                 long snapshotBytes = 0;
-                FavoriteRecordsSnapshot? reusedRecords;
+                var known = Volatile.Read(ref favoriteDays);
+                Volatile.Write(ref favoriteDaysUsed, Environment.TickCount64);
                 lock (sync)
                 {
                     manual = GetFavoriteTags().Select(NormalizeFavoriteTag).ToHashSet(StringComparer.Ordinal);
                     using var fileLock = AcquireFileLock(FavoriteActivityLock);
                     var files = FavoriteActivityFiles(cutoff, at);
-                    logStamp = FavoriteLogStamp(files);
                     stamp = FavoriteActivityStamp(files, manual);
                     revision = Volatile.Read(ref favoriteActivityRevision);
                     if (favoriteSummaryCache.TryGetValue(rating, out var cached) && cached.Stamp == stamp && cached.Revision == revision &&
@@ -319,47 +323,31 @@ internal sealed partial class LocalStore
                     kinds = ReadFavoriteKindDocument().Where(pair => ValidFavoriteTag(pair.Key) && pair.Value is JsonValue value &&
                         value.TryGetValue<string>(out var kind) && kind is "character" or "tag")
                         .ToDictionary(pair => pair.Key, pair => pair.Value!.GetValue<string>(), StringComparer.Ordinal);
-                    reusedRecords = Volatile.Read(ref favoriteRecordsCache);
-                    if (reusedRecords is not null && (reusedRecords.Stamp != logStamp || reusedRecords.At > at ||
-                        reusedRecords.At < at.AddSeconds(-15) || reusedRecords.NextFutureAt <= at)) reusedRecords = null;
-                    if (reusedRecords is null) Volatile.Write(ref favoriteRecordsCache, null);
-                    foreach (var path in reusedRecords is null ? files : [])
+                    foreach (var path in files)
                     {
+                        var dayStamp = FavoriteStamp(path); var limited = File.Exists(path + ".limited");
+                        snapshotBytes += new FileInfo(path).Length;
+                        if (known?.GetValueOrDefault(path) is { } day && day.Stamp == dayStamp)
+                        { snapshots.Add((path, dayStamp, day, null, limited)); continue; }
                         var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
                             64 * 1024, FileOptions.SequentialScan);
-                        snapshots.Add((new FavoriteLogPrefix(stream, stream.Length), File.Exists(path + ".limited")));
-                        snapshotBytes += stream.Length;
+                        snapshots.Add((path, dayStamp, null, new FavoriteLogPrefix(stream, stream.Length), limited));
                     }
                 }
-                var records = reusedRecords?.Records.Where(record => record.At >= cutoff && record.At <= at).ToList() ?? [];
-                var incomplete = reusedRecords?.Incomplete ?? false;
-                var nextFutureAt = DateTimeOffset.MaxValue;
+                var records = new List<FavoriteActivityRecord>();
+                var incomplete = false;
+                var days = new Dictionary<string, FavoriteDay>(StringComparer.OrdinalIgnoreCase);
                 foreach (var snapshot in snapshots)
                 {
-                    incomplete |= snapshot.Limited;
-                    using var reader = new StreamReader(snapshot.Stream, Encoding.UTF8, true, 64 * 1024, leaveOpen: true);
-                    string? line;
-                    while ((line = reader.ReadLine()) is not null)
-                    {
-                        if (records.Count >= 50_000) { incomplete = true; break; }
-                        if (string.IsNullOrWhiteSpace(line)) continue;
-                        if (line.Length > 512_000) { incomplete = true; continue; }
-                        try
-                        {
-                            var record = JsonSerializer.Deserialize<FavoriteActivityRecord>(line, FavoriteJson);
-                            if (record is null || record.Work is null || record.Tokens is not { Count: > 0 and <= 160 } ||
-                                record.Tokens.Any(token => token is null || token.Length > 1000) ||
-                                record.Work.Thumbnail is null || record.Work.Tags is null || record.Work.CharacterTags is null ||
-                                record.Work.Tags.Concat(record.Work.CharacterTags).Any(tag => !ValidFavoriteTag(tag)) ||
-                                !CatalogState.IsSupported(record.Work.Source) || record.Work.Key != record.Work.Source + ":" + record.Work.Id)
-                            { incomplete = true; continue; }
-                            if (record.At >= cutoff && record.At <= at) records.Add(record);
-                            else if (record.At > at && record.At < nextFutureAt) nextFutureAt = record.At;
-                        }
-                        catch (JsonException) { incomplete = true; }
-                    }
-                    if (records.Count >= 50_000) break;
+                    var day = days[snapshot.Path] = snapshot.Known ?? ReadFavoriteDay(snapshot.Stream!, snapshot.Stamp);
+                    incomplete |= snapshot.Limited || day.Incomplete;
+                    var current = day.Records.Where(record => record.At >= cutoff && record.At <= at).ToList();
+                    records.AddRange(current.Take(50_000 - records.Count));
+                    if (records.Count >= 50_000) { incomplete = true; break; }
                 }
+                // Bound the memory. Every day was captured together with its own stamp, so
+                // activity recorded meanwhile only makes that day stale, never wrong.
+                Volatile.Write(ref favoriteDays, snapshotBytes <= 32 * 1024 * 1024 && records.Count < 50_000 ? days : null);
                 var summary = BuildFavoriteSummary(records, rating, manual);
                 summary.Kinds = kinds; summary.Incomplete = incomplete || records.Any(record => !record.Work.FilteringComplete);
                 lock (sync)
@@ -370,17 +358,38 @@ internal sealed partial class LocalStore
                         FavoriteActivityStamp(FavoriteActivityFiles(cutoff, at), latestManual) == stamp)
                     {
                         favoriteSummaryCache[rating] = (stamp, at, revision, summary);
-                        // Ratings share one immutable parsed input, not repeated
-                        // decoding of the same logs. Keep memory and time bounded;
-                        // a future event becoming eligible must force a fresh read.
-                        if (reusedRecords is null && snapshotBytes <= 32 * 1024 * 1024 && records.Count < 50_000)
-                            Volatile.Write(ref favoriteRecordsCache, new(logStamp, at, nextFutureAt, records, incomplete));
                     }
                 }
                 return summary;
             }
-            finally { foreach (var snapshot in snapshots) snapshot.Stream.Dispose(); }
+            finally { foreach (var snapshot in snapshots) snapshot.Stream?.Dispose(); }
         }
+    }
+
+    private static FavoriteDay ReadFavoriteDay(Stream stream, string stamp)
+    {
+        var records = new List<FavoriteActivityRecord>(); var incomplete = false;
+        using var reader = new StreamReader(stream, Encoding.UTF8, true, 64 * 1024, leaveOpen: true);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (records.Count >= 50_000) { incomplete = true; break; }
+            if (line.Length > 512_000) { incomplete = true; continue; }
+            try
+            {
+                var record = JsonSerializer.Deserialize<FavoriteActivityRecord>(line, FavoriteJson);
+                if (record is null || record.Work is null || record.Tokens is not { Count: > 0 and <= 160 } ||
+                    record.Tokens.Any(token => token is null || token.Length > 1000) ||
+                    record.Work.Thumbnail is null || record.Work.Tags is null || record.Work.CharacterTags is null ||
+                    record.Work.Tags.Concat(record.Work.CharacterTags).Any(tag => !ValidFavoriteTag(tag)) ||
+                    !CatalogState.IsSupported(record.Work.Source) || record.Work.Key != record.Work.Source + ":" + record.Work.Id)
+                { incomplete = true; continue; }
+                records.Add(record);
+            }
+            catch (JsonException) { incomplete = true; }
+        }
+        return new(stamp, records, incomplete);
     }
 
     private static FavoriteActivitySummary BuildFavoriteSummary(List<FavoriteActivityRecord> records, string rating, HashSet<string> manual)

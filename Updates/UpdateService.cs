@@ -295,8 +295,38 @@ internal sealed class UpdateService(string? installationRoot, HttpClient? transp
         }
         finally { gate.Release(); }
     }
+    // Every update leaves its download in the staging folder. An entry goes only when no
+    // installation can still need it: the installed release is at least as new, or nothing
+    // has touched it for a day (the launcher waits one minute). Installed releases stay.
+    public void CleanStaging()
+    {
+        try
+        {
+            if (installation is null || !Directory.Exists(Path.Combine(installation.Root, "staging"))) return;
+            var installed = installation.Current().Sequence; var publicKey = installation.Config.PublicKey;
+            foreach (var entry in new DirectoryInfo(Path.Combine(installation.Root, "staging")).GetDirectories())
+            {
+                if (!Regex.IsMatch(entry.Name, "^(?:activation-)?[0-9a-f]{32}$") || entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                var files = entry.GetFileSystemInfos();
+                if (files.Any(file => file is not FileInfo || !Regex.IsMatch(file.Name, @"^(?:DART(?:\.Windows)?\.exe|signed-release\.json(?:\.[0-9a-f]{32}\.tmp)?)$"))) continue;
+                var abandoned = files.Append(entry).Max(file => file.LastWriteTimeUtc) < clock.GetUtcNow().UtcDateTime.AddDays(-1);
+                try { if (abandoned || Finished(entry.FullName, installed, publicKey)) entry.Delete(recursive: true); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { /* In use; the next start tries again. */ }
+            }
+        }
+        // Without a confirmed installed version nothing here is known to be finished.
+        catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException) { }
+    }
+    private static bool Finished(string entry, long installed, string publicKey)
+    {
+        var signature = Path.Combine(entry, "signed-release.json");
+        if (!File.Exists(signature)) return false;
+        try { return ReleaseProtocol.Verify(File.ReadAllText(signature), publicKey).Sequence <= installed; }
+        catch (InvalidOperationException) { return false; }
+    }
     public async Task<string> PrepareAsync(CancellationToken cancellationToken)
     {
+        string? folder = null;
         await gate.WaitAsync(cancellationToken);
         try
         {
@@ -306,7 +336,7 @@ internal sealed class UpdateService(string? installationRoot, HttpClient? transp
             if (candidateScope != Scope(source)) throw new InvalidOperationException("Настройки обновлений изменились. Проверьте выпуск заново.");
             ReleaseProtocol.CheckUpgrade(installation.Current(), update.Release);
             status = status with { Installing = true };
-            var folder = Path.Combine(installation.Root, "staging", Guid.NewGuid().ToString("N"));
+            folder = Path.Combine(installation.Root, "staging", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             var target = Path.Combine(folder, update.Release.ArtifactName);
             using var request = Request(update.Artifact, source, true);
@@ -328,7 +358,13 @@ internal sealed class UpdateService(string? installationRoot, HttpClient? transp
             ReleaseProtocol.WriteAtomic(Path.Combine(folder, "signed-release.json"), System.Text.Encoding.UTF8.GetBytes(update.Envelope));
             return folder;
         }
-        catch { status = status with { Installing = false }; throw; }
+        catch
+        {
+            status = status with { Installing = false };
+            try { if (folder is not null) Directory.Delete(folder, recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { /* CleanStaging removes the partial file later. */ }
+            throw;
+        }
         finally { gate.Release(); }
     }
 }

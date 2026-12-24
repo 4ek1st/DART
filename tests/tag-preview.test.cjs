@@ -19,6 +19,19 @@ test('a large viewed library normalizes repeated tag text once instead of blocki
     assert(calls <= tags.length + 2, `repeated library metadata performed ${calls} Unicode normalizations`);
   } finally { String.prototype.normalize = normalize; }
 });
+test('a library with tens of thousands of different tags is normalized once, not again on every hover', () => {
+  const items = Array.from({ length: 1000 }, (_, index) => work(index,
+    Array.from({ length: 30 }, (_, tag) => `distinct_cost_fixture_${index}_${tag}`)));
+  const normalize = String.prototype.normalize;
+  let calls = 0;
+  const hover = () => items.some(item => Preview.matchesTag(item, 'distinct_cost_fixture_missing'));
+  assert.equal(hover(), false);
+  String.prototype.normalize = function (...args) { calls++; return normalize.apply(this, args); };
+  try {
+    assert.equal(hover(), false);
+    assert.equal(calls, 0, `a repeated scan of 30,000 known tags performed ${calls} Unicode normalizations`);
+  } finally { String.prototype.normalize = normalize; }
+});
 function fixture(more = {}) {
   const calls = { viewed: [], search: [] };
   const options = {

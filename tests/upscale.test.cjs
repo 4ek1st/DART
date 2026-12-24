@@ -525,6 +525,33 @@ test('automatic failures stay bounded even after more than the recent-attempt ca
   assert.equal(reads, 129, 'each connected target may be attempted once; evicting recent metadata must not restart failures');
 });
 
+test('an automatic result dropped from the recent list or the cleared cache is made again when its image returns', async t => {
+  const reads = [];
+  const viewer = autoViewer({ auto: true, readImage: async (item, url) => {
+    reads.push(url);
+    if (url.includes('broken')) throw new Error('image');
+    return new Blob(['pixels']);
+  } }); t.after(() => viewer.api.dispose());
+  viewer.api.mounted(); await viewer.settle();
+  // Browsing replaces the image element, as opening another artwork does.
+  const open = async url => {
+    for (const image of viewer.images.splice(0)) image.isConnected = false;
+    const image = viewer.image(url); viewer.api.mounted(); viewer.intersect(image); await viewer.settle();
+  };
+  const first = 'https://example.test/first.png', broken = 'https://example.test/broken.png';
+  const times = url => reads.filter(value => value === url).length;
+  await open(first); await open(broken);
+  await open(first); assert.equal(times(first), 1, 'a retained result is reused');
+  for (let index = 0; index < 30; index++) await open(`https://example.test/other-${index}.png`);
+  await open(first); assert.equal(times(first), 2, 'an evicted result is made again');
+  await open(broken); assert.equal(times(broken), 1, 'a failure is still attempted once');
+  viewer.handlers.get('click')({ preventDefault() {},
+    target: { closest: () => ({ dataset: { upscaleAction: 'clear' } }) } });
+  await viewer.settle();
+  await open(first); assert.equal(times(first), 3, 'a cleared result is made again');
+  await open(broken); assert.equal(times(broken), 1);
+});
+
 test('automatic preference saves disable the control, roll back failures and preserve scale and auto independently', async t => {
   const viewer = autoViewer({ auto: true }); t.after(() => viewer.api.dispose());
   viewer.api.mounted(); await viewer.settle();

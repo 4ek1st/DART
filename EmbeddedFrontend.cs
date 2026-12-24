@@ -15,8 +15,17 @@ internal static class EmbeddedFrontend
             return Path.Combine(AppContext.BaseDirectory, "wwwroot");
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Не найден файл программы.");
         var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ArtCatalog", "Frontend", ReleaseProtocol.FileHash(executable));
+            "ArtCatalog", "Frontend", BuildId(executable));
         return Extract(directory);
+    }
+
+    // An installed release lives in releases/<build id>, and the launcher has just checked
+    // the program against that id. Reading the whole file again would only repeat it.
+    internal static string BuildId(string executable)
+    {
+        var folder = new FileInfo(executable).Directory;
+        return folder?.Parent?.Name == "releases" && ReleaseProtocol.IsHash(folder.Name)
+            ? folder.Name : ReleaseProtocol.FileHash(executable);
     }
 
     internal static string Extract(string directory)

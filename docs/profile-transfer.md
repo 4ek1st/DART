@@ -35,10 +35,21 @@ requests through the existing bounded detail-recovery path.
 
 Desktop HTTP contract:
 
-- `GET /api/profile-transfer/export`: JSON attachment.
+- `GET /api/profile-transfer/export`: JSON attachment. Records of the local
+  profile that the format cannot hold are left out and counted in the
+  `X-DART-Export-Skipped` response header, for example
+  `{"unreadable":{"follows":1},"overLimit":{"viewedIdentities":12}}`, and shown
+  in Settings. Android up to 0.1.16 refuses a whole file over one unknown value,
+  so artist and account names are limited to letters, digits, space and `_-.()`
+  here even though Windows accepts more. Unknown identity tokens, member aliases
+  and seen keys inside a kept record are dropped without a count. A profile above
+  20 MiB answers 413 and creates no file.
 - `POST /api/profile-transfer/preview`: raw document → per-collection counts.
 - `POST /api/profile-transfer/import?applySettings=false`: raw document →
-  `{added, skipped, settingsApplied, backupCreated, changed}`.
+  `{added, skipped, limited, settingsApplied, backupCreated, changed}`.
+  Favorite tags fill the list up to its limit of 100; `limited.favoriteTags`
+  counts the ones that did not fit. Other merged limits refuse the whole import
+  and name the limit.
 
 POST requests require the actual same-origin Origin header. Bodies and portable
 documents are limited to 20 MiB, JSON depth32, total artwork records100000,

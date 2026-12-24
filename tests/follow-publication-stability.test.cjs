@@ -56,6 +56,49 @@ function fixture({ count = 1, save = async () => ({}) } = {}) {
     get remembered() { return remembered; } };
 }
 
+test('the Following heading counts new works, not their copies on other catalogs', async () => {
+  const f = fixture({ count: 1 });
+  const mirrors = ['danbooru', 'gelbooru', 'rule34', 'sankaku'].map((source, index) => ({ key: `${source}:${index + 50}`,
+    source, id: String(index + 50), title: 'Artwork', rating: 'g', tags: ['sample_tag'], contentHash: 'a'.repeat(32),
+    images: [`https://example.org/mirror-${index}.jpg`], published: '2025-02-01T00:00:00Z' }));
+  f.groups[0].follow.seenAt = { all: '2025-01-15T00:00:00Z' };
+  f.groups[0].items.push(...mirrors, { ...mirrors[0], key: 'danbooru:90', id: '90', contentHash: 'b'.repeat(32),
+    images: ['https://example.org/single.jpg'] });
+  await f.flush();
+  assert.equal(f.tab.items.length, 3);
+  assert.equal(f.tab.newKeys.size, 5, 'every new post keeps its own key');
+  Object.assign(f.context, { escapeHtml: String, names: {}, sourceStatusButton: () => '',
+    renderGrid: () => '', skeletons: () => '', filterFeedWorks: items => items });
+  vm.runInContext(source.slice(source.indexOf('function renderFollowArtist('),
+    source.indexOf('\nfunction renderProfile(')), f.context);
+  assert.match(f.context.renderFollows(f.tab), /<h2>[^<]* · 2 новых<\/h2>/);
+});
+
+test('the saved Following preview holds what the server keeps, however many artists are followed', async () => {
+  const f = fixture({ count: 400 });
+  const tags = Array.from({ length: 120 }, (_, index) => `sample_descriptive_tag_${index}`);
+  let read = 0;
+  f.groups.forEach(({ items }, artist) => {
+    items.length = 0;
+    for (let index = 0; index < 24; index++) items.push({ key: `gelbooru:${artist * 100 + index}`, source: 'gelbooru',
+      title: 'Artwork', rating: 'g', tags, get published() { read++; return new Date(1.7e12 - index * 1e9).toISOString(); } });
+  });
+  await f.save();
+  const { groups } = JSON.parse(f.posts[0].body);
+  assert.equal(groups.reduce((count, group) => count + group.items.length, 0), 800, 'LocalStore keeps 800 records');
+  assert(groups.every(group => group.items.length <= 12 && group.items[0].key.split(':')[1] % 100 === 0), 'newest works first');
+  assert(f.posts[0].body.length < 4_000_000, `${f.posts[0].body.length} characters would be rejected`);
+  assert(read < 67 * 24 * 12, 'artists beyond the limit must not be sorted');
+});
+
+test('a rejected Following preview is reported and offered again', async () => {
+  const f = fixture({ save: async () => { throw new Error('HTTP 413'); } }), warnings = [];
+  f.context.console = { warn: (...values) => warnings.push(values.join(' ')) };
+  await f.save(); await f.save();
+  assert.equal(f.posts.length, 2);
+  assert.match(warnings[0], /preview.*HTTP 413/);
+});
+
 test('an identical follow publication does not refilter or render the final feed twice', async () => {
   const f = fixture();
   await f.flush();

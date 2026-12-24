@@ -23,6 +23,8 @@ public sealed class PublicSettings
     public bool HasSankakuSession { get; set; }
     public bool SankakuAvailable { get; set; } = true;
     public string SankakuLogin { get; set; } = "";
+    public bool KeysUnreadable { get; set; }
+    public bool SankakuUnreadable { get; set; }
 }
 
 public sealed class ContentPreferences
@@ -140,6 +142,7 @@ public sealed class FollowedArtist
     public string FollowedAt { get; set; } = "";
     public Dictionary<string, string> SeenAt { get; set; } = [];
     public Dictionary<string, List<string>> SeenKeys { get; set; } = [];
+    internal FollowedArtist Copy() => (FollowedArtist)MemberwiseClone();
 }
 
 internal sealed partial class LocalStore : ISankakuSessionStore
@@ -167,11 +170,11 @@ internal sealed partial class LocalStore : ISankakuSessionStore
     private readonly string favoriteTagsLockFile;
     private readonly string settingsFile;
     private SettingsUpdate settings = new();
+    private bool keysUnreadable;
 
     public LocalStore(string? customDirectory = null)
     {
-        directory = customDirectory ?? ResolveDefaultDirectory(AppContext.BaseDirectory,
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        directory = ResolveDirectory(customDirectory);
         Directory.CreateDirectory(directory);
         followsFile = Path.Combine(directory, "follows.json");
         followsLockFile = Path.Combine(directory, "follows.lock");
@@ -188,12 +191,11 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         favoriteTagsLockFile = Path.Combine(directory, "favorite-tags.lock");
         settingsFile = Path.Combine(directory, "settings.bin");
         savedWorks = new SavedWorksStore(directory);
-        if (File.Exists(settingsFile))
-        {
-            var data = Dpapi.Unprotect(File.ReadAllBytes(settingsFile));
-            settings = JsonSerializer.Deserialize<SettingsUpdate>(data, Json) ?? new();
-        }
+        settings = ReadProtected<SettingsUpdate>(settingsFile, out keysUnreadable) ?? new();
     }
+
+    internal static string ResolveDirectory(string? customDirectory) => customDirectory ??
+        ResolveDefaultDirectory(AppContext.BaseDirectory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
 
     private static string ResolveDefaultDirectory(string applicationRoot, string localAppData)
     {
@@ -213,7 +215,8 @@ internal sealed partial class LocalStore : ISankakuSessionStore
     public SavedWorksJsonSnapshot GetSavedWorksJsonSnapshot(string collection) => savedWorks.GetJsonSnapshot(collection);
     public SavedWorkChange ChangeSavedWork(string collection, CatalogItem item, bool ensureSaved) =>
         savedWorks.Change(collection, item, ensureSaved);
-    public bool RepairSavedGroup(CatalogItem expected, List<CatalogItem> groups) => savedWorks.RepairGroup(expected, groups);
+    public SavedGroupChange ChangeSavedGroup(CatalogItem expected, List<CatalogItem> groups) => savedWorks.RepairGroup(expected, groups);
+    public bool RepairSavedGroup(CatalogItem expected, List<CatalogItem> groups) => ChangeSavedGroup(expected, groups).Changed;
     public bool ToggleBookmark(CatalogItem item) => savedWorks.Toggle("bookmarks", item);
     public bool ToggleLike(CatalogItem item) => savedWorks.Toggle("likes", item);
     public bool EnsureLike(CatalogItem item) => savedWorks.EnsureSaved("likes", item);
@@ -332,7 +335,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         lock (sync)
         {
             using var fileLock = AcquireFileLock(followsLockFile);
-            return ReadFollowsFile(followsFile).Where(follow => CatalogState.IsSupported(follow.Source)).ToList();
+            return ReadFollowsSnapshot().Where(follow => CatalogState.IsSupported(follow.Source)).ToList();
         }
     }
 
@@ -341,7 +344,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         lock (sync)
         {
             using var fileLock = AcquireFileLock(followsLockFile);
-            var follows = ReadFollowsFile(followsFile);
+            var follows = ReadFollowsSnapshot().ToList();
             var key = string.Join(':', request.Source.ToLowerInvariant(),
                 "",
                 request.ArtistId.ToLowerInvariant());
@@ -360,7 +363,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
                     }
                 });
             }
-            WriteAtomic(followsFile, JsonSerializer.SerializeToUtf8Bytes(follows, Json));
+            WriteFollowsSnapshot(follows);
             return index < 0;
         }
     }
@@ -370,11 +373,11 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         lock (sync)
         {
             using var fileLock = AcquireFileLock(followsLockFile);
-            var follows = ReadFollowsFile(followsFile);
-            var follow = follows.Find(entry => entry.Key == key && entry.Source == "danbooru");
-            if (follow is null) return false;
-            follow.GelbooruTag = tag;
-            WriteAtomic(followsFile, JsonSerializer.SerializeToUtf8Bytes(follows, Json));
+            var follows = ReadFollowsSnapshot().ToList();
+            var index = follows.FindIndex(entry => entry.Key == key && entry.Source == "danbooru");
+            if (index < 0) return false;
+            follows[index] = follows[index].Copy(); follows[index].GelbooruTag = tag;
+            WriteFollowsSnapshot(follows);
             return true;
         }
     }
@@ -384,33 +387,41 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         lock (sync)
         {
             using var fileLock = AcquireFileLock(followsLockFile);
-            var follows = ReadFollowsFile(followsFile);
+            var follows = ReadFollowsSnapshot().ToList();
             var keys = update.Keys.ToHashSet(StringComparer.Ordinal);
             var changed = false;
-            foreach (var follow in follows.Where(follow => keys.Contains(follow.Key)))
+            for (var index = 0; index < follows.Count; index++)
             {
-                follow.SeenKeys ??= [];
-                var viewed = follow.SeenKeys.GetValueOrDefault(update.Rating) ?? [];
-                var incoming = update.WorkKeys.GetValueOrDefault(follow.Key) ?? [];
-                follow.SeenKeys[update.Rating] = viewed.Concat(incoming)
-                    .Distinct(StringComparer.Ordinal).TakeLast(2000).ToList();
+                if (!keys.Contains(follows[index].Key)) continue;
+                var viewed = follows[index].SeenKeys?.GetValueOrDefault(update.Rating) ?? [];
+                var incoming = update.WorkKeys.GetValueOrDefault(follows[index].Key) ?? [];
+                var next = viewed.Concat(incoming).Distinct(StringComparer.Ordinal).TakeLast(2000).ToList();
+                if (next.SequenceEqual(viewed)) continue;
+                follows[index] = follows[index].Copy();
+                follows[index].SeenKeys = new(follows[index].SeenKeys ?? []) { [update.Rating] = next };
                 changed = true;
             }
-            if (changed) WriteAtomic(followsFile, JsonSerializer.SerializeToUtf8Bytes(follows, Json));
+            if (changed) WriteFollowsSnapshot(follows);
         }
     }
 
     public PublicSettings GetPublicSettings()
     {
-        lock (sync) return new PublicSettings
+        lock (sync)
         {
-            UserId = settings.UserId,
-            HasApiKey = !string.IsNullOrWhiteSpace(settings.ApiKey),
-            Rule34UserId = settings.Rule34UserId ?? "",
-            HasRule34ApiKey = !string.IsNullOrWhiteSpace(settings.Rule34ApiKey),
-            HasSankakuSession = GetSankakuSession().AccessToken.Length > 0,
-            SankakuLogin = GetSankakuSession().Login
-        };
+            var sankaku = ReadSankakuSession(out var sankakuUnreadable);
+            return new PublicSettings
+            {
+                UserId = settings.UserId,
+                HasApiKey = !string.IsNullOrWhiteSpace(settings.ApiKey),
+                Rule34UserId = settings.Rule34UserId ?? "",
+                HasRule34ApiKey = !string.IsNullOrWhiteSpace(settings.Rule34ApiKey),
+                KeysUnreadable = keysUnreadable,
+                HasSankakuSession = sankaku.AccessToken.Length > 0,
+                SankakuLogin = sankaku.Login,
+                SankakuUnreadable = sankakuUnreadable
+            };
+        }
     }
 
     public string GetClientStateJson()
@@ -721,7 +732,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
 
     private RecommendationTagPreferenceState ReadRecommendationTagPreferences(JsonObject? capturedClient = null)
     {
-        if (File.Exists(recommendationPreferencesFile))
+        if (DurableFile.Exists(recommendationPreferencesFile))
         {
             foreach (var path in new[] { recommendationPreferencesFile,
                 recommendationPreferencesFile + ".bak" })
@@ -746,11 +757,20 @@ internal sealed partial class LocalStore : ISankakuSessionStore
             if (capturedClient is not null)
                 return new RecommendationTagPreferenceState { Preferences = ValidRecommendationTagPreferences(
                     capturedClient["recommendationTagPreferences"]?.Deserialize<Dictionary<string, string>>(Json) ?? []) };
-            // The recommendation-file lock may already be held. An atomic
-            // client-state replacement gives us a stable old/new read without
-            // acquiring its lock in the reverse order of profile transfer.
-            if (!File.Exists(clientStateFile)) return new();
-            using var input = new FileStream(clientStateFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            // The recommendation-file lock may already be held. A client-state
+            // replacement gives us a stable old/new read without acquiring its
+            // lock in the reverse order of profile transfer. For a moment between
+            // its two renames only the backup exists.
+            FileStream? opened = null;
+            for (var attempt = 0; opened is null && attempt < 5; attempt++)
+                try { opened = new FileStream(clientStateFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+                catch (FileNotFoundException)
+                {
+                    if (!File.Exists(clientStateFile + ".bak")) return new();
+                    Thread.Sleep(10);
+                }
+            using var input = opened;
+            if (input is null) return new();
             using var legacy = JsonDocument.Parse(input);
             if (legacy.RootElement.TryGetProperty("recommendationTagPreferences", out var value) &&
                 value.ValueKind == JsonValueKind.Object)
@@ -806,17 +826,18 @@ internal sealed partial class LocalStore : ISankakuSessionStore
             };
             var plain = JsonSerializer.SerializeToUtf8Bytes(settings, Json);
             WriteAtomic(settingsFile, Dpapi.Protect(plain));
+            keysUnreadable = false;
         }
     }
 
-    public SankakuSession GetSankakuSession()
+    public SankakuSession GetSankakuSession() => ReadSankakuSession(out _);
+
+    private SankakuSession ReadSankakuSession(out bool unreadable)
     {
         lock (sync)
         {
             using var fileLock = AcquireFileLock(Path.Combine(directory, "sankaku-session.lock"));
-            var path = Path.Combine(directory, "sankaku-session.bin");
-            if (!File.Exists(path)) return new();
-            return JsonSerializer.Deserialize<SankakuSession>(Dpapi.Unprotect(File.ReadAllBytes(path)), Json) ?? new();
+            return ReadProtected<SankakuSession>(Path.Combine(directory, "sankaku-session.bin"), out unreadable) ?? new();
         }
     }
 
@@ -828,8 +849,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
             var path = Path.Combine(directory, "sankaku-session.bin");
             if (expectedToken is not null)
             {
-                var current = File.Exists(path) ? JsonSerializer.Deserialize<SankakuSession>(
-                    Dpapi.Unprotect(File.ReadAllBytes(path)), Json) ?? new() : new();
+                var current = ReadProtected<SankakuSession>(path, out _) ?? new();
                 if (current.AccessToken != expectedToken) return false;
             }
             WriteAtomic(path, Dpapi.Protect(JsonSerializer.SerializeToUtf8Bytes(session, Json)));
@@ -837,31 +857,36 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         }
     }
 
-    private static void WriteAtomic(string path, byte[] bytes)
+    // Windows cannot decrypt these files after a reinstall, on another account or
+    // when they are damaged. Fall back to the backup, then to empty credentials,
+    // and leave the original alone: the account that wrote it may still open it.
+    private static T? ReadProtected<T>(string path, out bool unreadable) where T : class
     {
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
+        unreadable = false;
+        if (!DurableFile.Exists(path)) return null;
+        foreach (var candidate in new[] { path, path + ".bak" })
         {
-            File.WriteAllBytes(temporary, bytes);
-            if (File.Exists(path)) File.Copy(path, path + ".bak", overwrite: true);
-            File.Move(temporary, path, overwrite: true);
+            if (!File.Exists(candidate)) continue;
+            try { return JsonSerializer.Deserialize<T>(Dpapi.Unprotect(File.ReadAllBytes(candidate)), Json); }
+            catch (Exception error) when (error is Win32Exception or JsonException) { }
         }
-        finally
-        {
-            if (File.Exists(temporary)) File.Delete(temporary);
-        }
+        unreadable = true;
+        return null;
     }
 
+    private static void WriteAtomic(string path, byte[] bytes) => DurableFile.Write(path, bytes);
+
+    private static int fileLockAttempts = 50;
     private static FileStream AcquireFileLock(string lockFile)
     {
-        for (var attempt = 0; attempt < 50; attempt++)
+        for (var attempt = 0; attempt < fileLockAttempts; attempt++)
         {
             try
             {
                 return new FileStream(lockFile, FileMode.OpenOrCreate,
                     FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException) when (attempt < 49)
+            catch (IOException) when (attempt < fileLockAttempts - 1)
             {
                 Thread.Sleep(50);
             }
@@ -871,7 +896,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
 
     private static List<FollowedArtist> ReadFollowsFile(string path)
     {
-        if (!File.Exists(path)) return [];
+        if (!DurableFile.Exists(path)) return [];
         try
         {
             return JsonSerializer.Deserialize<List<FollowedArtist>>(File.ReadAllText(path), Json) ?? [];
@@ -894,7 +919,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
 
     private static ContentPreferences ReadContentPreferencesFile(string path)
     {
-        if (!File.Exists(path)) return new();
+        if (!DurableFile.Exists(path)) return new();
         try
         {
             return JsonSerializer.Deserialize<ContentPreferences>(File.ReadAllText(path), Json)
@@ -918,7 +943,7 @@ internal sealed partial class LocalStore : ISankakuSessionStore
 
     private static List<string> ReadStringListFile(string path)
     {
-        if (!File.Exists(path)) return [];
+        if (!DurableFile.Exists(path)) return [];
         foreach (var candidate in new[] { path, path + ".bak" })
         {
             if (!File.Exists(candidate)) continue;

@@ -55,6 +55,19 @@ Could not save current changes. Please try again.|Не удалось сохра
 Profile merged. Some views could not refresh; reopen the affected tab.|Профиль объединён. Некоторые экраны не обновились; откройте нужную вкладку заново.|Profil zusammengeführt. Einige Ansichten wurden nicht aktualisiert; öffne den betroffenen Tab erneut.
 Could not import the profile. Existing data has been preserved.|Не удалось импортировать профиль. Существующие данные сохранены.|Das Profil konnte nicht importiert werden. Vorhandene Daten wurden behalten.
 Could not export the profile. Existing data has been preserved.|Не удалось экспортировать профиль. Существующие данные сохранены.|Das Profil konnte nicht exportiert werden. Vorhandene Daten wurden behalten.
+This profile is larger than 20 MB, the most that DART on Windows and Android can transfer. No file was created and nothing was changed.|Профиль больше 20 МБ — это предел переноса между DART на Windows и Android. Файл не создан, в профиле ничего не изменено.|Dieses Profil ist größer als 20 MB, mehr kann DART zwischen Windows und Android nicht übertragen. Es wurde keine Datei erstellt und nichts verändert.
+Profile exported.|Профиль экспортирован.|Profil exportiert.
+These records stay only on this PC, because the shared file format cannot hold them.|Эти записи остались только на этом ПК: общий формат файла их не поддерживает.|Diese Einträge bleiben nur auf diesem PC, weil das gemeinsame Dateiformat sie nicht aufnehmen kann.
+The oldest records above the file limit were left out.|Самые старые записи сверх лимита файла не вошли.|Die ältesten Einträge über dem Dateilimit wurden ausgelassen.
+Other records|Другие записи|Andere Einträge
+Could not read the existing profile. Its files have been preserved.|Не удалось прочитать текущий профиль. Его файлы сохранены.|Das vorhandene Profil konnte nicht gelesen werden. Seine Dateien wurden behalten.
+Too many saved works in the profile.|В профиле слишком много сохранённых работ.|Das Profil enthält zu viele gespeicherte Werke.
+DART keeps up to 100 favorite tags. Remove some and import this file again to add the rest.|DART хранит не больше 100 избранных тегов. Удалите лишние и импортируйте файл ещё раз, чтобы добавить остальные.|DART speichert höchstens 100 Lieblings-Tags. Entferne einige und importiere die Datei erneut, um die übrigen hinzuzufügen.
+Not imported|Не импортировано|Nicht importiert
+Nothing was imported.|Ничего не импортировано.|Es wurde nichts importiert.
+Too many followed artists in the merged profile.|После объединения получилось бы слишком много подписок.|Das zusammengeführte Profil hätte zu viele Abonnements.
+Too many merged content filters.|После объединения получилось бы слишком много фильтров контента.|Das zusammengeführte Profil hätte zu viele Inhaltsfilter.
+Too many recommendation preferences in the merged profile.|После объединения получилось бы слишком много предпочтений рекомендаций.|Das zusammengeführte Profil hätte zu viele Empfehlungsvorlieben.
 Could not export the profile.|Не удалось экспортировать профиль.|Das Profil konnte nicht exportiert werden.
 Copy|Копировать|Kopieren
 Artwork tags|Теги работы|Werk-Tags
@@ -67,6 +80,9 @@ Could not save the session. Please try again.|Не удалось сохрани
 Multiple images · Count verified when opened|Несколько изображений · Число уточняется при открытии|Mehrere Bilder · Die Anzahl wird beim Öffnen geprüft
 Images:|Изображения:|Bilder:
 Could not load the next artwork. Try again later.|Не удалось загрузить следующую работу. Повторите позже.|Das nächste Werk konnte nicht geladen werden. Versuche es später erneut.
+Could not read the saved sign-in data. Open Sources in Settings.|Не удалось прочитать сохранённые данные входа. Откройте «Источники» в настройках.|Die gespeicherten Anmeldedaten konnten nicht gelesen werden. Öffne „Quellen“ in den Einstellungen.
+Windows could not read the saved Gelbooru and Rule34 keys. Enter them again.|Windows не смогла прочитать сохранённые ключи Gelbooru и Rule34. Введите их заново.|Windows konnte die gespeicherten Schlüssel für Gelbooru und Rule34 nicht lesen. Gib sie erneut ein.
+Windows could not read the saved Sankaku sign-in. Sign in again.|Windows не смогла прочитать сохранённый вход в Sankaku. Войдите снова.|Windows konnte die gespeicherte Sankaku-Anmeldung nicht lesen. Melde dich erneut an.
 Settings|Настройки|Einstellungen
 Appearance|Оформление|Darstellung
 Color and theme|Цвет и тема|Farben und Design
@@ -450,7 +466,7 @@ Failed to save viewed history|Историю просмотренных рабо
 Failed to save the viewed marker. The New label may reappear next time.|Не удалось сохранить отметку просмотра. При следующем открытии метка «Новое» может повториться.|Angesehen-Markierung konnte nicht gespeichert werden. Die Kennzeichnung Neu kann beim nächsten Öffnen erneut erscheinen.
 Enter one or more tags|Введите один или несколько тегов|Geben Sie einen oder mehrere Tags ein
 A tag cannot exceed 100 characters|Один тег не может быть длиннее 100 символов|Ein Tag darf höchstens 100 Zeichen lang sein
-You can exclude up to 100 tags|Можно исключить не больше 100 тегов|Sie können höchstens 100 Tags ausschließen
+You can exclude up to 1000 tags|Можно исключить не больше 1000 тегов|Sie können höchstens 1000 Tags ausschließen
 Enter one artist tag without special search commands|Укажите один тег художника без специальных команд поиска|Geben Sie einen Künstler-Tag ohne spezielle Suchbefehle ein
 The tag combination is too long. Select fewer tags.|Слишком длинная комбинация тегов. Выберите меньше тегов.|Die Tag-Kombination ist zu lang. Wählen Sie weniger Tags.
 Set an API key in settings to load Gelbooru works.|Для работ Gelbooru укажите API key в настройках.|Geben Sie in den Einstellungen einen API-Schlüssel für Gelbooru-Werke an.
@@ -635,6 +651,7 @@ Viewing statistics are collected from this update onward.|Статистика �
 Some activity could not be counted. Figures are partial.|Часть просмотров не удалось учесть. Статистика неполная.|Ein Teil der Aktivität konnte nicht gezählt werden. Die Angaben sind unvollständig.
 Loading Favorites…|Загружаем избранное…|Favoriten werden geladen…
 Could not load Favorites. Your choices are still saved.|Не удалось загрузить избранное. Ваш выбор сохранён.|Favoriten konnten nicht geladen werden. Deine Auswahl bleibt gespeichert.
+You can keep up to 100 favorite tags and characters. Remove one first.|Можно хранить не больше 100 избранных тегов и персонажей. Сначала удалите один.|Du kannst höchstens 100 Lieblings-Tags und -Charaktere behalten. Entferne zuerst einen.
 Could not save Favorite. Please try again.|Не удалось сохранить избранное. Попробуйте ещё раз.|Der Favorit konnte nicht gespeichert werden. Versuche es erneut.
 Enter one tag with underscores, without search commands.|Введите один тег с подчёркиваниями, без команд поиска.|Gib einen Tag mit Unterstrichen ohne Suchbefehle ein.
 No viewed preview yet|Пока нет просмотренной обложки|Noch keine betrachtete Vorschau

@@ -39,3 +39,45 @@ test('copy link/tag/author use their exact intended value',async()=>{
  await h.run('copy-value',{kind:'author',author:{name:'Test Artist',artistId:'test_artist'}});
  assert.deepEqual(texts,['https://danbooru.donmai.us/posts/1','blue_archive','test_artist']);
 });
+// The server answers with the change of its own list, as LocalStore.SetHiddenArtwork does.
+function hiddenServer(list){
+ const copy=value=>JSON.parse(JSON.stringify(value)),state={list:copy(list),reads:0};
+ const same=(a,b)=>{const values=new Set(Logic.workHistoryTokens(a));return Logic.workHistoryTokens(b).some(token=>values.has(token));};
+ state.request=async(url,options)=>{
+  if(!options){state.reads++;return copy(state.list);}
+  const {item,hidden}=JSON.parse(options.body),found=state.list.filter(saved=>same(saved,item));
+  const added=hidden&&!found.length?item:null,removed=hidden?[]:found.map(saved=>saved.key);
+  state.list=[...(added?[added]:[]),...state.list.filter(saved=>!removed.includes(saved.key))];
+  return copy({saved:hidden,added,removed,count:state.list.length});
+ };
+ return state;
+}
+test('a short reply keeps the hidden list exact through mirrors, restoring and quick changes',async()=>{
+ const hash='a'.repeat(32),server=hiddenServer([work(1,{contentHash:hash}),work(2,{contentHash:hash}),work(3)]);
+ const h=A.create({request:server.request,tokens:Logic.workHistoryTokens});await h.load();
+ await Promise.all([h.setHidden(work(4),true),h.setHidden(work(5),true),h.setHidden(work(3),false)]);
+ assert.deepEqual(h.items().map(item=>item.key),server.list.map(item=>item.key));
+ assert.equal(h.isHidden(work(3)),false);assert.equal(h.isHidden(work(4)),true);
+ // One confirmed copy restores every entry of the same file.
+ await h.setHidden(work(9,{contentHash:hash}),false);
+ assert.deepEqual(h.items().map(item=>item.key),['danbooru:5','danbooru:4']);
+ for(const id of [1,2,9])assert.equal(h.isHidden(work(id,{contentHash:hash})),false);
+ assert.equal(server.reads,1,'the list is not read again for its own changes');
+});
+test('hiding one work does not read every hidden work again',async()=>{
+ const server=hiddenServer([]);let read=0;
+ const h=A.create({request:async(url,options)=>options?{saved:true,added:JSON.parse(options.body).item,removed:[],count:++server.count}:server.list,
+  tokens:item=>{read++;return Logic.workHistoryTokens(item);}});
+ server.list=Array.from({length:4000},(_,id)=>work(id+1));server.count=4000;await h.load();
+ const before=h.items();read=0;await h.setHidden(work(9001),true);
+ assert(read<10,`one change read ${read} works`);
+ assert.notEqual(h.items(),before,'views compare the list itself');assert.equal(h.items().length,4001);
+ assert.equal(h.isHidden(work(9001)),true);assert.equal(h.isHidden(work(4000)),true);
+});
+test('a total that differs reloads the hidden list instead of trusting a stale copy',async()=>{
+ const server=hiddenServer([work(1)]),h=A.create({request:server.request,tokens:Logic.workHistoryTokens});
+ await h.load();server.list=[work(7),work(1)]; // Changed by an import.
+ await h.setHidden(work(2),true);await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(server.reads,2);assert.deepEqual(h.items().map(item=>item.key),['danbooru:2','danbooru:7','danbooru:1']);
+ assert.equal(await A.create({request:async()=>({}),toast(){}}).setHidden(work(1),true),false,'an unknown reply is a failure');
+});

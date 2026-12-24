@@ -128,7 +128,9 @@ internal sealed class SankakuApi(ISankakuSessionStore sessions, HttpClient? tran
         var response = await SendAsync(path, null, token, cancellationToken);
         if (InvalidToken(response) && token.Length > 0)
         {
-            token = await RefreshAsync(token, cancellationToken);
+            // The site may already have replaced the refresh token. A closed tab stops
+            // waiting, but the renewal itself finishes and stores the new one.
+            token = await RefreshAsync(token, CancellationToken.None).WaitAsync(cancellationToken);
             response = await SendAsync(path, null, token, cancellationToken);
             if (InvalidToken(response))
             {

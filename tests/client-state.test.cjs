@@ -72,3 +72,41 @@ test('teardown patches use byte size and retain exact tabs rather than truncatin
   assert.deepEqual(patch.session, small.session);
   assert.equal(patch.recent, undefined, 'native patch merge retains the stored history');
 });
+
+test('unsaved state survives a crash, but an older copy never replaces newer saved state', async () => {
+  const local = storage(); let offline = false, native = {};
+  // Each launch reads the native state first, as loadClientState does.
+  const launch = () => {
+    const writer = createWriter({ storage: local, schedule: () => 1, cancel() {},
+      send: async body => { if (offline) throw Error('offline'); native = JSON.parse(body); } });
+    return { writer, pending: writer.readPending(native) };
+  };
+  const tabs = kind => ({ session: { tabs: [{ kind }] } });
+
+  // Nothing of this launch reached the disk before DART was killed.
+  let { writer } = launch(); offline = true;
+  await writer.save(tabs('likes'));
+  // A second crash right after the start must not lose it either.
+  let next = launch(); assert.deepEqual(next.pending?.session, tabs('likes').session);
+  await next.writer.save(next.pending);
+  next = launch(); assert.deepEqual(next.pending?.session, tabs('likes').session);
+  offline = false; await next.writer.save(next.pending);
+  assert.equal(launch().pending, null);
+
+  // Only the last change of this launch is missing.
+  ({ writer } = launch()); await writer.save(tabs('home'));
+  offline = true; await writer.save(tabs('recent')); offline = false;
+  const left = local.getItem('dart-client-state-pending');
+  assert.deepEqual(launch().pending?.session, tabs('recent').session);
+
+  // The copy stayed behind while DART saved under another address and came back to this one.
+  const elsewhere = createWriter({ storage: storage(), send: async body => { native = JSON.parse(body); } });
+  await elsewhere.save(tabs('follows'));
+  local.setItem('dart-client-state-pending', left);
+  assert.equal(launch().pending, null);
+  assert.equal(local.getItem('dart-client-state-pending'), undefined);
+  // The same launch saved again after leaving its copy.
+  native = { ...JSON.parse(left), clientRevision: JSON.parse(left).clientRevision + 1 };
+  local.setItem('dart-client-state-pending', left);
+  assert.equal(launch().pending, null);
+});

@@ -17,7 +17,8 @@
     const result = tag && tag.length <= 100 && !/[\x00-\x1f\x7f*?]/.test(raw) && !tag.startsWith('-') &&
       !/^(order|sort|rating|source|id|date|score|user|fav):/.test(tag) ? tag : '';
     if (original.length <= 200) {
-      if (normalizedTags.size >= 4096) normalizedTags.delete(normalizedTags.keys().next().value);
+      // Above the distinct tags of a large library; a smaller cache is refilled on every scan.
+      if (normalizedTags.size >= 65536) normalizedTags.clear();
       normalizedTags.set(original, result);
     }
     return result;

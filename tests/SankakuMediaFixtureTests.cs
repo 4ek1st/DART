@@ -104,12 +104,51 @@ internal static class SankakuMediaFixtureTests
         recordStore.RefreshSavedMedia(recordMedia!);var record = new LocalStore(Path.Combine(root, "record-hash")).GetSavedWorksSnapshot("likes").Items.Single();Expect(record.Key == "danbooru:7" && record.Title == "Retained mixed title" && record.Thumbnail == recordMedia!.Thumbnail, "owned-record recovery changed the primary identity or failed to persist media");
         Console.WriteLine("Sankaku legacy numeric IDs: exact owned hashes, bounded lookup, rejected ambiguity, retained identity, canonical tag requests and saved media persistence: PASS");
     }
+    // Opening Liked after a day renews one link per visible card. Together they are
+    // one change of the library, and starred copies of the same works need it as well.
+    private static void RenewedTogether(string root)
+    {
+        var directory = Path.Combine(root, "renewed"); var store = new LocalStore(directory);
+        static string Url(int id, string sign) => $"https://s.sankakucomplex.com/data/neutral{id}.png?e=4102444800&m={sign}";
+        static CatalogItem Saved(int id, string sign) => new() { Key = "sankaku:Neutral" + id, Source = "sankaku", Id = "Neutral" + id, Title = "Study " + id,
+            Thumbnail = Url(id, sign), Images = [Url(id, sign)], ContentHash = id.ToString("x32") };
+        for (var id = 1; id <= 5; id++) { store.ToggleLike(Saved(id, "old")); if (id < 4) store.SetFavoriteArtwork(Saved(id, "old"), true); }
+        store.ToggleLike(new() { Key = "danbooru:9", Source = "danbooru", Id = "9", Title = "Unrelated" });
+        var group = Saved(6, "old"); group.MemberKeys = [group.Key, "sankaku:Neutral7"]; group.GroupMembers = [Saved(6, "old"), Saved(7, "old")];
+        group.Images = [Url(6, "old"), Url(7, "old")]; store.ToggleLike(group);
+        var likes = Path.Combine(directory, "saved-works-v1.json"); var stars = Path.Combine(directory, "favorite-artworks-v1", "saved-works-v1.json");
+        var before = (Likes: File.ReadAllBytes(likes), Stars: File.ReadAllBytes(stars), store.GetSavedWorksSnapshot("likes").Revision);
+        for (var id = 1; id <= 8; id++) store.QueueSavedMedia(Saved(id, "fresh"));
+        Expect(File.ReadAllBytes(likes).SequenceEqual(before.Likes), "every renewed link rewrote the library at once");
+        store.FlushSavedMedia();
+        Expect(File.ReadAllBytes(likes + ".bak").SequenceEqual(before.Likes) && File.ReadAllBytes(stars + ".bak").SequenceEqual(before.Stars), "several renewed links must be one write");
+        Expect(store.GetSavedWorksSnapshot("likes").Revision == before.Revision, "renewed links changed the membership revision");
+        var reopened = new LocalStore(directory); var saved = reopened.GetLikes();
+        Expect(saved.Count == 7 && saved.Where(item => item.Source == "sankaku").All(item => item.Images.All(url => url.EndsWith("m=fresh")) && item.Thumbnail.EndsWith("m=fresh")) &&
+            saved.Single(item => item.Key == group.Key).GroupMembers.All(member => member.Images.Single().EndsWith("m=fresh")), "a renewed link was lost, or a group kept an expired page");
+        Expect(reopened.GetFavoriteArtworks().Count == 3 && reopened.GetFavoriteArtworks().All(item => item.Images.Single().EndsWith("m=fresh") && item.Title.StartsWith("Study")),
+            "a starred work kept its expired link");
+        var stamp = (File.GetLastWriteTimeUtc(likes), File.GetLastWriteTimeUtc(stars));
+        for (var id = 1; id <= 5; id++) store.QueueSavedMedia(Saved(id, "fresh"));
+        store.QueueSavedMedia(Saved(99, "fresh")); store.FlushSavedMedia(); store.FlushSavedMedia();
+        Expect(stamp == (File.GetLastWriteTimeUtc(likes), File.GetLastWriteTimeUtc(stars)), "known links or unsaved works caused a write");
+        // Nobody has to ask for the write.
+        store.QueueSavedMedia(Saved(2, "newer"));
+        for (var attempt = 0; attempt < 100 && store.GetLikes().Single(item => item.Id == "Neutral2").Thumbnail != Url(2, "newer"); attempt++) Thread.Sleep(50);
+        Expect(store.GetLikes().Single(item => item.Id == "Neutral2").Thumbnail == Url(2, "newer"), "a queued link was never saved");
+        // A profile without starred works does not get a library for them.
+        var plain = new LocalStore(Path.Combine(root, "no-stars")); plain.ToggleLike(Saved(1, "old")); plain.QueueSavedMedia(Saved(1, "fresh")); plain.FlushSavedMedia();
+        Expect(!Directory.Exists(Path.Combine(root, "no-stars", "favorite-artworks-v1")), "renewing a link created an empty library");
+        Console.WriteLine("Sankaku renewed links: one write for a screen of cards, groups, starred copies and unchanged links PASS");
+    }
+
     public static async Task Run()
     {
         var root = Path.Combine(Path.GetTempPath(), "DART-Sankaku-Media-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
+            RenewedTogether(root);
             await LegacyMedia(root);
             var store = new LocalStore(root);using var handler = new HeldTags();using var http = new HttpClient(handler);var service = new CatalogService(store);
             typeof(CatalogService).GetField("Sankaku", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, new SankakuApi(store, http));

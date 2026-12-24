@@ -162,3 +162,48 @@ test('leaving the imported library cancels publication of pending thumbnail reco
   f.releases.get('a').resolve({ thumbnail: 'https://s.sankakucomplex.com/a.jpg' }); await turn();
   assert.equal(post.thumbnail, ''); assert.equal(f.renders, 0);
 });
+
+test('an export names every record it left out, and the real reason when it fails', async () => {
+  const I18n = require('../wwwroot/i18n.js');
+  const reply = (status, value, skipped) => ({ ...response(value, status), headers: new Headers(skipped ? { 'X-DART-Export-Skipped': JSON.stringify(skipped) } : {}) });
+  const run = async answer => {
+    let downloads = 0;
+    const controller = Transfer.create({ fetch: async () => answer, download: async () => { downloads++; } });
+    return { saved: await controller.export(), downloads, message: controller.state.error };
+  };
+  assert.deepEqual(await run(reply(200, {})), { saved: true, downloads: 1, message: '' });
+  const partial = await run(reply(200, {}, { unreadable: { hiddenAuthors: 2, follows: 1, recommendationExposureGroups: 3 }, overLimit: { viewedIdentities: 12 } }));
+  assert.equal(partial.saved, true); assert.equal(partial.downloads, 1);
+  assert.equal(partial.message, 'Profile exported. These records stay only on this PC, because the shared file format cannot hold them.' +
+    ' Hidden authors: 2. Following: 1. Other records: 3. The oldest records above the file limit were left out. Viewed identities: 12.');
+  const large = await run(reply(413, { detail: 'Profile file exceeds 20 MB.' }));
+  assert.equal(large.saved, false); assert.equal(large.downloads, 0); assert.match(large.message, /larger than 20 MB/);
+  const damaged = await run(reply(409, { detail: 'Could not read the existing profile. Its files have been preserved.' }));
+  assert.match(damaged.message, /^Could not read the existing profile/);
+  assert.match((await run({ ok: false, status: 500, json: async () => { throw new Error('no body'); } })).message, /^Could not export the profile/);
+  try {
+    for (const language of ['ru', 'de']) {
+      I18n.setLanguage(language, false);
+      for (const { message } of [partial, large, damaged])
+        assert.doesNotMatch(I18n.translate(message), /\b(?:records|Hidden authors|Following|oldest|larger|existing profile|exported)\b/i, language);
+    }
+  } finally { I18n.setLanguage('en', false); }
+});
+
+test('an import reports favorite tags above the limit and the real reason of a refusal', async () => {
+  const run = async (status, value, afterImport) => {
+    const controller = Transfer.create({ fetch: async url => url.endsWith('preview') ? response({}) : response(value, status), afterImport });
+    await controller.choose(file()); controller.setConsent(true);
+    return { imported: await controller.import(), message: controller.state.error, result: controller.state.result, pending: !!controller.state.pending };
+  };
+  const full = { added: { likes: 1 }, changed: true, limited: { favoriteTags: 20 } };
+  const limited = await run(200, full);
+  assert.equal(limited.imported, true); assert.deepEqual(limited.result, full);
+  assert.match(limited.message, /up to 100 favorite tags.*Not imported: 20\.$/);
+  assert.match((await run(200, full, async () => { throw new Error('refresh'); })).message, /Not imported: 20\. Profile merged\./);
+  assert.equal((await run(200, { added: {}, changed: true, limited: {} })).message, '');
+  const refused = await run(400, { detail: 'Too many merged content filters. Nothing was imported.' });
+  assert.equal(refused.imported, false); assert.equal(refused.pending, true);
+  assert.equal(refused.message, 'Too many merged content filters. Nothing was imported.');
+  assert.match((await run(400, {})).message, /not a supported DART profile/);
+});

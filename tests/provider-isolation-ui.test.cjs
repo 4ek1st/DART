@@ -48,6 +48,34 @@ for (const provider of CatalogLogic.supportedSources) test(`both real cache/tran
     'one provider must not occupy every ordinary transport lane');
 });
 
+test('slow replies from every provider leave a lane for thumbnails and one for the opened artwork', async t => {
+  const calls = [], gates = [], pending = [];
+  const context = vm.createContext({ CatalogLogic, DartResourceCache, AbortController, URLSearchParams,
+    structuredClone, setTimeout, clearTimeout, addCatalogVisualHashes() {},
+    fetch: async url => {
+      calls.push(url);
+      if (!url.startsWith('/api/image')) { const gate = deferred(); gates.push(gate); await gate.promise; }
+      return { ok: true, headers: { get() { return ''; } }, json: async () => ({ items: [], errors: {}, hasMoreSources: [] }),
+        blob: async () => ({ size: 10 }) };
+    } });
+  vm.runInContext(source.slice(source.indexOf('async function request('), source.indexOf('\nconst visualHashJobs')), context);
+  const track = value => { pending.push(value.catch(() => {})); return value; };
+  t.after(async () => { for (let round = 0; round < 16; round++) { gates.forEach(gate => gate.resolve()); await tick(); } await Promise.all(pending); });
+  for (const provider of CatalogLogic.supportedSources) for (let index = 0; index < 2; index++)
+    track(context.request(`/api/profile?source=${provider}&artist=neutral_${index}`));
+  await tick();
+  assert.equal(calls.length, 3, 'catalog replies may hold three of the four ordinary lanes');
+  let thumbnails = 0;
+  for (let index = 0; index < 6; index++)
+    track(context.readMediaBlob(`https://example.test/thumbnail-${index}.jpg`).then(() => { thumbnails++; }));
+  for (let round = 0; round < 6; round++) await tick();
+  assert.equal(thumbnails, 6, 'thumbnails must not wait for a provider');
+  track(context.request('/api/detail?source=danbooru&id=2', { priority: 'foreground' })); await tick();
+  assert(calls.includes('/api/detail?source=danbooru&id=2'), 'the opened artwork uses the foreground reserve');
+  gates[0].resolve(); gates.at(-1).resolve(); await tick(); await tick();
+  assert.equal(calls.filter(url => url.startsWith('/api/profile')).length, 4, 'a finished reply lets the next one start');
+});
+
 for (const kind of ['home', 'search']) test(`${kind} publishes the ready source and keeps independent cursors while a peer is held`, async () => {
   const slow = deferred(), calls = [], rendered = [];
   const tab = { id: 1, kind, rating: 'all', query: 'forest', selectedSources: ['danbooru', 'gelbooru'], items: [] };

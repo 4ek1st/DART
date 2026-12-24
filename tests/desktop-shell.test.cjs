@@ -59,18 +59,13 @@ function updateFixture(t, responses, extraWindow = {}) {
 }
 const available = { available: true, verified: true, version: '0.2.6', configured: true };
 
-test('native Close waits for saved session and leaves the window open on a failed write', async t => {
-  const messages = []; let finish;
+test('Close always reaches the native window, which saves the session and asks after a failure', async t => {
+  const messages = [];
   const fixture = updateFixture(t, [{ available: false }], {
     chrome: { webview: { postMessage: message => messages.push(message), addEventListener() {} } },
-    flushClientState: () => new Promise(resolve => { finish = resolve; })
+    flushClientState: async () => false
   });
-  const click = fixture.controls.handlers.get('click');
-  const event = { target: { closest: () => ({ dataset: { windowCommand: 'close' } }) } };
-  const failed = click(event); assert.equal(messages.length, 0);
-  finish(false); await failed; assert.equal(messages.length, 0);
-  const saved = click(event); assert.equal(messages.length, 0);
-  finish(true); await saved;
+  await fixture.controls.handlers.get('click')({ target: { closest: () => ({ dataset: { windowCommand: 'close' } }) } });
   assert.deepEqual(messages, [{ type: 'window-command', command: 'close' }]);
 });
 

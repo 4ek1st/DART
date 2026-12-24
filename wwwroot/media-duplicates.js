@@ -82,12 +82,23 @@
     return { resolve, add, restore, entries: () => [...parents], get revision() { return revision; } };
   }
 
+  // Variants of one picture differ late in the comparison, so remember the pairs
+  // already told apart. An image decoded again has a new signature and no memory.
+  const different = new WeakMap();
+  function sameSignature(left, right) {
+    if (!left || !right || different.get(left)?.has(right) || different.get(right)?.has(left)) return false;
+    if (sameImagePixels(left, right)) return true;
+    if (!different.has(left)) different.set(left, new WeakSet());
+    different.get(left).add(right);
+    return false;
+  }
+
   function uniqueImages(urls, index, keyForUrl, signatureForUrl) {
     const seen = [];
     return urls.filter(url => {
       const key = keyForUrl(url), signature = signatureForUrl(key);
       const duplicate = seen.find(previous => index.resolve(previous.key) === index.resolve(key) ||
-        signature && sameImagePixels(previous.signature, signature));
+        sameSignature(previous.signature, signature));
       if (duplicate) { index.add(key, duplicate.key); return false; }
       seen.push({ key, signature });
       return true;

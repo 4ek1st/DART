@@ -4,7 +4,7 @@ using System.Text.Json;
 using ArtCatalog;
 
 if (args.Contains("--upscale-only")) { await UpscaleFixtureTests.RunAsync(); return; }
-if (args.Contains("--providers-only")) { await DanbooruTransportFixtureTests.RunAsync(); await SourceAvailabilityFixtureTests.RunAsync(); await ArtistEnrichmentBudgetFixtureTests.RunAsync(); return; }
+if (args.Contains("--providers-only")) { await PausedSourceFixtureTests.RunAsync(); await DanbooruTransportFixtureTests.RunAsync(); await SourceAvailabilityFixtureTests.RunAsync(); await ArtistEnrichmentBudgetFixtureTests.RunAsync(); return; }
 
 if (args.Length >= 2 && args[0] is "--frontend-extract" or "--frontend-hold-lock")
 {
@@ -29,12 +29,19 @@ RatingSelectionFixtureTests.Run();
 CurationFixtureTests.Run();
 SavedWorksFixtureTests.Run();
 LocalDocumentCacheFixtureTests.Run();
+UnreadableCredentialsFixtureTests.Run();
+DurableWriteFixtureTests.Run();
 FavoritesFixtureTests.Run();
 ArtworkActionsFixtureTests.Run();
 FavoriteGroupsFixtureTests.Run();
 ProfileTransferFixtureTests.Run();
 ImageContentFixtureTests.Run();
 await GelbooruAliasFixtureTests.RunAsync();
+await PausedSourceFixtureTests.RunAsync();
+await SessionCloseFixtureTests.RunAsync();
+await SingleInstanceFixtureTests.RunAsync();
+await LocalPortFixtureTests.RunAsync();
+await CatalogReplyFixtureTests.RunAsync();
 await DanbooruTransportFixtureTests.RunAsync();
 await SourceAvailabilityFixtureTests.RunAsync();
 await ArtistEnrichmentBudgetFixtureTests.RunAsync();
@@ -109,6 +116,17 @@ static async Task RunFrontendExtractionFixture()
     }
     try
     {
+        // The installed program is named by its verified release folder, without another full read.
+        var buildId = assembly.GetType("ArtCatalog.EmbeddedFrontend")!.GetMethod("BuildId", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var installed = Path.Combine(directory, "releases", new string('a', 64), "DART.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(installed)!); File.WriteAllText(installed, "neutral program");
+        using (new FileStream(installed, FileMode.Open, FileAccess.Read, FileShare.None))
+            Expect((string)buildId.Invoke(null, [installed])! == new string('a', 64), "An installed release must not be hashed again");
+        var portable = Path.Combine(directory, "releases", "portable", "DART.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(portable)!); File.Copy(installed, portable);
+        Expect((string)buildId.Invoke(null, [portable])! == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(portable))).ToLowerInvariant(),
+            "A program outside a release folder is identified by its content");
+
         var cache = Path.Combine(directory, "shared-cache");
         var simultaneous = Enumerable.Range(0, 4).Select(_ => Start("--frontend-extract", cache)).ToArray();
         await Task.WhenAll(simultaneous.Select(CompleteFrontendChild));
