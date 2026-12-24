@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "packageName": "com.artcatalog.mobile",
-  "versionCode": 18,
-  "versionName": "0.1.16",
+  "versionCode": 19,
+  "versionName": "0.1.17",
   "minSdk": 26,
-  "apkUrl": "https://github.com/4ek1st/DART/releases/download/android-v0.1.16/DART.Android-0.1.16.apk",
-  "sha256": "40a1555f20209c8faaf436f7c269fe65f5ab93730de5bc41dcb06ab60eac1db2",
-  "size": 2169986,
-  "releaseNotes": "# DART for Android 0.1.16\n\n- Swipe your finger left for the next artwork and right for the previous one. Detail pages, fullscreen images and videos use the same direction, with matching page animation.\n- Published neighboring artworks remain usable while background feed grouping is busy. Confirmed copies are skipped, and page lookahead uses the latest published source list.\n- Repeated double-tap likes show their heart immediately instead of inheriting the previous fade-out delay. Likes remain saved locally in the background.\n- Pinch zoom follows the center of both fingers. Lifting one finger keeps the image still; full-quality image upgrades preserve the selected subject and zoom. Double-tap liking no longer also enables Android's one-finger quick zoom.\n- Imported Sankaku previews refresh in the open Liked, Bookmarks and History pages. A failed visible thumbnail can trigger exact-post recovery even when another old media URL has not been tried yet. Saved identities and separate like/bookmark states are preserved.\n\nInstall this APK over the existing app to preserve the local profile. The Android in-app updater remains removed; use the ordinary release link in About for manual downloads. Whether Google Play Protect changes its classification must be checked on the device and is not established by these local tests."
+  "apkUrl": "https://github.com/4ek1st/DART/releases/download/android-v0.1.17/DART.Android-0.1.17.apk",
+  "sha256": "b7f26c466ff366243d4cbbd04fc96f1d04e02ba8d6972f3565315a8ac6cae349",
+  "size": 2186370,
+  "releaseNotes": "# DART for Android 0.1.17\n\n- Bookmarks, Liked and Following open and refresh with much shorter pauses on large libraries, especially with content filters enabled.\n- A dropped connection no longer silences a source for long. Refresh or a tap on the message retries at once, and the feed shows why a source is not answering. Limits set by the source itself are still respected.\n- Rotating the screen keeps the open artwork, the current picture and the video position. A running import reports its result on the new screen.\n- Tall pictures and strips load at a readable size, and zooming in reads the visible part from the original file.\n- If the profile cannot be saved, for example because storage is full, DART says so, keeps the changes in memory and retries. Browsing no longer rewrites the profile after every loaded page.\n- Profile export no longer fails over one long title or unusual author name. It lists what the format could not hold. Import accepts the author names used by the current Windows version and reports what did not fit.\n- Saving a picture follows redirects of the allowed hosts and leaves no empty file after a failed download.\n- Changing a filter or hiding a tag also updates the lists you return to with Back.\n\nProfiles exported from this version can contain author names that Windows versions before 0.2.90 reject. Update DART for Windows to 0.2.90 before importing them.\n\nInstall this APK over the existing app to preserve the local profile. The Android in-app updater remains removed; use the ordinary release link in About for manual downloads."
 }
