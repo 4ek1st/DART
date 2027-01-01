@@ -63,12 +63,29 @@ test('gallery W/S use physical keys across Russian, German and Caps Lock layouts
     assert.equal(Gallery.shortcut({ code, key }, { closest: () => ({}) }), 0);
   }
 });
-test('wheel paging is bounded per gesture; zoomed wheels pan and ctrl-wheel keeps zoom', () => {
-  assert.equal(Gallery.wheelMode({ length: 3, scale: 1, ctrlKey: false, video: false }), 'page');
-  assert.equal(Gallery.wheelMode({ length: 3, scale: 2, ctrlKey: false, video: false }), 'pan');
-  assert.equal(Gallery.wheelMode({ length: 3, scale: 1, ctrlKey: true, video: false }), 'zoom');
-  assert.equal(Gallery.wheelMode({ length: 1, scale: 1, ctrlKey: false, video: false }), 'zoom');
-  assert.equal(Gallery.wheelMode({ length: 3, scale: 1, ctrlKey: false, video: true }), 'page');
+test('the wheel does one thing on every artwork, whatever its page count; Shift swaps and Ctrl always zooms', () => {
+  const mode = options => Gallery.wheelMode({ length: 1, scale: 1, video: false, ...options });
+  for (const length of [1, 3]) for (const scale of [1, 2]) {
+    assert.equal(mode({ length, scale }), 'zoom', 'zoom is the default for single and multi-page artworks');
+    assert.equal(mode({ length, scale, wheel: 'zoom' }), 'zoom');
+    assert.equal(mode({ length, scale, wheel: 'pages', shiftKey: true }), 'zoom');
+    for (const wheel of ['zoom', 'pages']) assert.equal(mode({ length, scale, wheel, ctrlKey: true }), 'zoom');
+    assert.equal(mode({ length, scale, wheel: 'zoom', shiftKey: true }), length > 1 ? 'page' : 'none');
+  }
+  assert.equal(mode({ length: 3, wheel: 'pages' }), 'page');
+  assert.equal(mode({ length: 1, wheel: 'pages' }), 'none', 'a single picture must not start zooming instead');
+  for (const length of [1, 3]) assert.equal(mode({ length, scale: 2, wheel: 'pages' }), 'pan');
+  for (const length of [1, 3]) for (const wheel of ['zoom', 'pages']) for (const scale of [1, 2]) {
+    assert.equal(mode({ length, scale, wheel, long: true }), 'pan', 'a long picture is read by scrolling');
+    assert.equal(mode({ length, scale, wheel, long: true, shiftKey: true }), 'zoom');
+    assert.equal(mode({ length, scale, wheel, long: true, ctrlKey: true }), 'zoom');
+  }
+  assert.equal(mode({ length: 3, video: true }), 'native');
+  assert.equal(mode({ length: 3, video: true, wheel: 'pages' }), 'page');
+  assert.equal(mode({ length: 1, video: true, wheel: 'pages' }), 'native');
+  assert.equal(mode({ length: 3, video: true, ctrlKey: true }), 'native');
+});
+test('wheel paging is bounded per gesture', () => {
   const gesture = Gallery.wheelGesture();
   assert.equal(gesture(40, 1000), 1); assert.equal(gesture(80, 1060), 0);
   assert.equal(gesture(20, 1100), 0); assert.equal(gesture(-40, 1120), -1);

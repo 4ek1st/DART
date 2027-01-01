@@ -89,6 +89,53 @@ test('zoom keeps the pointed pixel fixed, constrains panning and resets to fit',
   assert.deepEqual({ ...context.quickPreviewZoomAt(zoomed, 1.0000000000000002, 80, 70, 400, 300) }, start);
 });
 
+test('a very tall picture opens at a readable width instead of a thin strip', () => {
+  const long = (...args) => { const size = context.quickPreviewLongSize(...args); return size && { ...size }; };
+  for (const [vw, vh] of [[2560, 1440], [1280, 800], [420, 800]]) for (const fullscreen of [false, true]) {
+    const size = long(1000, 11000, vw, vh, fullscreen);
+    assert(size.imageWidth >= Math.min(900, vw * .85), `${size.imageWidth}px is too narrow at ${vw}x${vh}`);
+    assert(Math.abs(size.imageHeight / size.imageWidth - 11) < .05);
+    assert(size.width <= vw && size.height <= vh && size.imageWidth <= size.width);
+    assert(size.imageHeight > size.height, 'the rest is reached by scrolling');
+  }
+  assert.equal(long(1000, 1400, 2560, 1440, false), null);
+  assert.equal(long(1400, 1000, 2560, 1440, false), null);
+  assert.equal(long(1000, 2550, 2560, 1440, false), null, 'a tall picture that is readable as a whole stays whole');
+  assert.equal(long(0, 0, 2560, 1440, false), null);
+});
+
+test('a tall picture starts at its top, scrolls to its end at 100% and zooms around the pointed pixel', () => {
+  const clamp = view => ({ ...context.quickPreviewClampPan(view, 900, 9900, 900, 1260) });
+  const top = clamp({ scale: 1, x: 0, y: Infinity });
+  assert.deepEqual(top, { scale: 1, x: 0, y: 4320 });
+  assert.deepEqual(clamp({ scale: 1, x: 50, y: -1e6 }), { scale: 1, x: 0, y: -4320 });
+  const zoomed = context.quickPreviewZoomAt(top, 2, 100, -200, 900, 9900, 900, 1260);
+  assert.equal(zoomed.scale, 2);
+  assert.equal((-200 - zoomed.y) / 2, -200 - top.y);
+  assert.equal(context.quickPreviewZoomAt(zoomed, 1, 100, -200, 900, 9900, 900, 1260).y, top.y);
+});
+
+test('the full picture replacing a coarser thumbnail keeps a tall picture at the line being read', () => {
+  const classes = new Set(), image = { naturalWidth: 22, naturalHeight: 250, dataset: {}, style: {} };
+  const stage = { style: { setProperty() {} }, querySelector: () => image,
+    classList: { contains: name => classes.has(name), toggle: (name, on) => on ? classes.add(name) : classes.delete(name) } };
+  const page = vm.createContext({ innerWidth: 2560, innerHeight: 1440, quickPreview: { classList: { contains: () => false },
+    querySelector: selector => selector === '.quick-preview-stage' ? stage : selector === '.quick-preview-gallery' ? null : {} } });
+  vm.runInContext('let quickPreviewView = { scale: 1, x: 0, y: 0 }, quickPreviewDrag = null, quickPreviewLong = null;' +
+    source.slice(start, end), page);
+  const paint = (width, height) => {
+    image.naturalWidth = width; image.naturalHeight = height;
+    vm.runInContext('paintQuickPreview(true)', page);
+    const size = page.quickPreviewLongSize(width, height, 2560, 1440, false), view = vm.runInContext('quickPreviewView', page);
+    return ((size.imageHeight * view.scale - size.height) / 2 - view.y) / size.imageHeight;
+  };
+  assert.equal(paint(22, 250), 0);
+  assert(Math.abs(paint(1000, 11000)) < 1e-9, 'still at the top');
+  vm.runInContext('quickPreviewView = { ...quickPreviewView, y: quickPreviewView.y - 3000 }', page);
+  const read = paint(1000, 11000);
+  assert(read > .25 && Math.abs(paint(22, 250) - read) < 1e-9, 'still at the same part of the picture');
+});
+
 test('only background warm-up of a gallery page is cut short; a page the user opened keeps the media limit', async () => {
   const limits = [], reads = [], original = AbortSignal.timeout;
   Object.assign(context, { DOMException, AbortSignal: { any: signals => AbortSignal.any(signals),
@@ -140,7 +187,9 @@ test('a fullscreen preview nudged by less than one percent still closes with a c
     quickPreview: { classList: { contains: () => true }, querySelector: () => stage,
       addEventListener(type, run) { click = run; } } });
   const from = source.indexOf("quickPreview.addEventListener('click'");
-  vm.runInContext('let quickPreviewView = { scale: 1 };' + source.slice(from, source.indexOf("\ndocument.addEventListener('keydown'", from)), context);
+  vm.runInContext('let quickPreviewView = { scale: 1 }, quickPreviewDragged = false;' + source.slice(from, source.indexOf("\ndocument.addEventListener('keydown'", from)), context);
   for (const scale of [1, 1.004, 2]) { vm.runInContext(`quickPreviewView = { scale: ${scale} }`, context); click({ target: stage }); }
   assert.equal(closed, 2, 'only a visibly zoomed image keeps the preview open');
+  vm.runInContext('quickPreviewView = { scale: 1 }; quickPreviewDragged = true', context); click({ target: stage });
+  assert.equal(closed, 2, 'releasing a dragged long picture is not a click beside it');
 });

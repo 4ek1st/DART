@@ -1,4 +1,4 @@
-# NSFW rating selection and video sound
+# NSFW rating selection, video sound and viewer wheel
 
 Right-click an NSFW mode button to enable Q and NSFW independently. The same
 menu is available on Home, Search, Recommendations, Following and artist
@@ -24,6 +24,19 @@ player that is scrolled away pauses and continues from the same position when it
 returns. With sound enabled only one of them starts by itself at a time; a player
 in native fullscreen or picture-in-picture goes on. A page with a single video
 keeps playing it while the page is scrolled.
+
+## Mouse wheel and tall pictures
+
+Settings > Appearance > **Mouse wheel in the viewer** selects what the wheel does
+in Space preview and fullscreen: zoom (the default) or turn pages. The choice
+applies equally to artworks with one page and with several; the wheel never
+switches meaning with the page count. Shift gives the other action, Ctrl and
+pinch always zoom, and a zoomed picture pans in the page mode. W/S, the vertical
+arrow keys and the page panel turn pages in both modes.
+
+A picture at least 2.5 times taller than wide that would be narrower than 480
+pixels opens at a readable width, from its top. The wheel, dragging, W/S and the
+vertical arrows scroll it; Ctrl or Shift + wheel and the buttons zoom.
 
 ## Verification
 

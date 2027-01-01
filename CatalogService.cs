@@ -1673,6 +1673,11 @@ internal sealed partial class CatalogService(LocalStore store)
         finally { videoGate.Release(); }
     }
 
+    // Original animations of 30 to 60 MB are ordinary in the catalogs.
+    private const int MaxImageBytes = 100_000_000;
+    internal TimeSpan ImageRetryDelay { get; set; } = TimeSpan.FromMilliseconds(700);
+    internal TimeSpan ImageSilence { get; set; } = TimeSpan.FromSeconds(10);
+
     public async Task WriteImageAsync(string rawUrl, HttpContext context)
     {
         if (rawUrl.Length > 2048 || !ValidImageUrl(rawUrl))
@@ -1680,77 +1685,98 @@ internal sealed partial class CatalogService(LocalStore store)
             context.Response.StatusCode = 400;
             return;
         }
-        var uri = new Uri(rawUrl);
         await imageGate.WaitAsync(context.RequestAborted);
         try
         {
-            for (var redirects = 0; redirects < 4; redirects++)
+            // One dropped connection or overloaded CDN node must not leave the viewer
+            // on a blurry preview. A definite answer, such as a missing file, is final.
+            for (var attempt = 0; ; attempt++)
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-                if (uri.Host.Equals("gelbooru.com", StringComparison.OrdinalIgnoreCase) ||
-                    uri.Host.EndsWith(".gelbooru.com", StringComparison.OrdinalIgnoreCase))
-                    request.Headers.Referrer = new Uri("https://gelbooru.com/");
-                else if (uri.Host.Equals("rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
-                         uri.Host.EndsWith(".rule34.xxx", StringComparison.OrdinalIgnoreCase))
-                    request.Headers.Referrer = new Uri("https://rule34.xxx/");
-                else if (SankakuMediaHost(uri.Host))
-                    request.Headers.Referrer = new Uri("https://sankaku.app/");
-                using var response = await Images.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
-                    context.RequestAborted);
-                if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is not null)
+                try
                 {
-                    uri = new Uri(uri, response.Headers.Location);
-                    if (uri.Scheme != "https" || !IsAllowedSourceHost(uri.Host)) break;
-                    continue;
+                    if (await TryWriteImageAsync(new Uri(rawUrl), context) || attempt > 0) return;
                 }
-                var mediaType = response.Content.Headers.ContentType?.MediaType ?? "";
-                if (!response.IsSuccessStatusCode ||
-                    !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
-                    !mediaType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException &&
+                                           !context.RequestAborted.IsCancellationRequested)
                 {
+                    if (context.Response.HasStarted) { context.Abort(); return; }
                     context.Response.StatusCode = 502;
-                    return;
+                    if (attempt > 0) return;
                 }
-                if (response.Content.Headers.ContentLength is > 30_000_000)
-                {
-                    context.Response.StatusCode = 413;
-                    return;
-                }
-                await using var input = await response.Content.ReadAsStreamAsync(context.RequestAborted);
-                await using var buffer = new MemoryStream();
-                var chunk = new byte[80 * 1024];
-                int count;
-                while ((count = await input.ReadAsync(chunk, context.RequestAborted)) > 0)
-                {
-                    if (buffer.Length + count > 30_000_000)
-                    {
-                        context.Response.StatusCode = 413;
-                        return;
-                    }
-                    await buffer.WriteAsync(chunk.AsMemory(0, count), context.RequestAborted);
-                }
-                var imageType = CatalogImageContent.Resolve(mediaType,
-                    buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
-                if (imageType is null)
-                {
-                    context.Response.StatusCode = 502;
-                    return;
-                }
-                context.Response.ContentType = imageType;
-                // Media addresses name one fixed file, so the browser may reuse it after a restart.
-                context.Response.Headers.CacheControl = buffer.Length > 0 ? "private, max-age=604800" : "no-store";
-                buffer.Position = 0;
-                await buffer.CopyToAsync(context.Response.Body, context.RequestAborted);
-                return;
+                await Task.Delay(ImageRetryDelay, context.RequestAborted);
             }
         }
-        catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) &&
-                                   !context.RequestAborted.IsCancellationRequested)
-        {
-            context.Response.StatusCode = 502;
-            return;
-        }
         finally { imageGate.Release(); }
+    }
+
+    // False means that the same request may succeed in a moment.
+    private async Task<bool> TryWriteImageAsync(Uri uri, HttpContext context)
+    {
+        // Limits silence rather than the whole download, so a large file may take its time.
+        using var silence = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        for (var redirects = 0; redirects < 4; redirects++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            if (uri.Host.Equals("gelbooru.com", StringComparison.OrdinalIgnoreCase) ||
+                uri.Host.EndsWith(".gelbooru.com", StringComparison.OrdinalIgnoreCase))
+                request.Headers.Referrer = new Uri("https://gelbooru.com/");
+            else if (uri.Host.Equals("rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                     uri.Host.EndsWith(".rule34.xxx", StringComparison.OrdinalIgnoreCase))
+                request.Headers.Referrer = new Uri("https://rule34.xxx/");
+            else if (SankakuMediaHost(uri.Host))
+                request.Headers.Referrer = new Uri("https://sankaku.app/");
+            silence.CancelAfter(ImageSilence);
+            using var response = await Images.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, silence.Token);
+            if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is not null)
+            {
+                uri = new Uri(uri, response.Headers.Location);
+                if (uri.Scheme != "https" || !IsAllowedSourceHost(uri.Host)) break;
+                continue;
+            }
+            var mediaType = response.Content.Headers.ContentType?.MediaType ?? "";
+            if (!response.IsSuccessStatusCode ||
+                !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
+                !mediaType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                context.Response.StatusCode = 502;
+                return (int)response.StatusCode < 500;
+            }
+            if (response.Content.Headers.ContentLength is > MaxImageBytes)
+            {
+                context.Response.StatusCode = 413;
+                return true;
+            }
+            await using var input = await response.Content.ReadAsStreamAsync(silence.Token);
+            await using var buffer = new MemoryStream((int)(response.Content.Headers.ContentLength ?? 0));
+            var chunk = new byte[80 * 1024];
+            while (true)
+            {
+                silence.CancelAfter(ImageSilence);
+                var count = await input.ReadAsync(chunk, silence.Token);
+                if (count == 0) break;
+                if (buffer.Length + count > MaxImageBytes)
+                {
+                    context.Response.StatusCode = 413;
+                    return true;
+                }
+                buffer.Write(chunk, 0, count);
+            }
+            silence.CancelAfter(Timeout.InfiniteTimeSpan);
+            var imageType = CatalogImageContent.Resolve(mediaType, buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
+            if (imageType is null)
+            {
+                context.Response.StatusCode = 502;
+                return true;
+            }
+            context.Response.StatusCode = 200;
+            context.Response.ContentType = imageType;
+            // Media addresses name one fixed file, so the browser may reuse it after a restart.
+            context.Response.Headers.CacheControl = buffer.Length > 0 ? "private, max-age=604800" : "no-store";
+            buffer.Position = 0;
+            await buffer.CopyToAsync(context.Response.Body, context.RequestAborted);
+            return true;
+        }
         context.Response.StatusCode = 502;
+        return true;
     }
 }

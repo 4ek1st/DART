@@ -8,7 +8,7 @@
 
   function normalize(value) {
     return { nsfwRatings: { q: value?.nsfwRatings?.q !== false, e: value?.nsfwRatings?.e !== false },
-      videoSound: value?.videoSound === true };
+      videoSound: value?.videoSound === true, wheel: value?.wheel === 'pages' ? 'pages' : 'zoom' };
   }
 
   function rating(mode, value) {

@@ -56,10 +56,14 @@
       panelLeft: (viewportWidth - width) / 2 >= 80 ? -72 : 8
     };
   }
-  function wheelMode({ length, scale, ctrlKey, video }) {
-    if (ctrlKey) return video ? 'native' : 'zoom';
-    if (length > 1) return scale > 1.01 ? 'pan' : 'page';
-    return video ? 'native' : 'zoom';
+  // The wheel keeps one meaning on every artwork, whatever its page count.
+  // Shift gives the other one for a moment; Ctrl (and a pinch) always zooms.
+  // Only a picture much taller than the screen is read by scrolling.
+  function wheelMode({ length, scale, ctrlKey, shiftKey = false, video, long = false, wheel = 'zoom' }) {
+    if (long) return ctrlKey || shiftKey ? 'zoom' : 'pan';
+    if (ctrlKey || (wheel === 'pages') === shiftKey) return video ? 'native' : 'zoom';
+    if (!shiftKey && scale > 1.01) return 'pan';
+    return length > 1 ? 'page' : video ? 'native' : 'none';
   }
   function wheelGesture() {
     let last = -Infinity, direction = 0, amount = 0;

@@ -71,6 +71,8 @@ let quickPreviewRenderPending = false;
 let quickPreviewGeneration = 0;
 let quickPreviewMediaController;
 let quickPreviewView = { scale: 1, x: 0, y: 0 };
+let quickPreviewDragged = false;
+let quickPreviewLong = null;
 let quickPreviewDrag = null;
 let quickPreviewZoomTimer = null;
 let quickPreviewGallery = null;
@@ -338,7 +340,9 @@ function readMediaBlob(url, signal, options = {}) {
   readMediaBlob.cache ||= DartResourceCache.create({
     key: CatalogLogic.mediaCacheKey, ttl: 5 * 60 * 1000,
     maxEntries: 256, maxBytes: 16 * 1024 * 1024, size: blob => blob.size,
-    concurrency: 4, timeout: 25000, foregroundReserve: 1, backgroundConcurrency: 2,
+    // The local server gives up on a silent site much earlier and asks it once
+    // more. This limit only bounds a large file that keeps arriving slowly.
+    concurrency: 4, timeout: 60000, foregroundReserve: 1, backgroundConcurrency: 2,
     load: (url, signal, scheduling) => catalogTransport().run(async transportSignal => {
       const response = await fetch(`/api/image?url=${encodeURIComponent(url)}`, { signal: transportSignal });
       if (!response.ok) throw new Error('Image unavailable');
@@ -4384,6 +4388,10 @@ async function moveArtwork(direction) {
   if (preview && typeof quickPreviewGallery !== 'undefined') quickPreviewGallery?.cancel();
   const route = preview ? quickPreviewRoute : tab?.artworkRoute;
   if (!route || route.disposed) return;
+  // Until the requested artwork appears, another press in the same direction asks
+  // to see it now. Counting it as one more step would pass over an unseen work.
+  const previous = route.navigationWaiting;
+  if (previous?.direction === direction && !previous.cancelled()) { previous.showNow?.(); return; }
   const generation = quickPreviewGeneration;
   const ticket = route.navigationTicket = (route.navigationTicket || 0) + 1;
   route.navigationController?.abort();
@@ -4396,56 +4404,80 @@ async function moveArtwork(direction) {
     const displayed = preview ? quickPreviewWork : currentTab()?.item;
     if (displayed) route.engine.select?.(displayed);
   };
-  for (let round = 0; round < 8; round++) {
-    const next = await route.engine.move(direction);
-    if (cancelled()) return;
-    if (!next) {
-      restoreDisplayed();
-      if (route.engine.state.error) toast('Could not load the next artwork. Try again later.');
-      return;
-    }
-    let item = route.warmed.get(next.key) || next;
-    const current = preview ? quickPreviewWork : tab?.item;
-    if (current && CatalogLogic.sameWork(current, item)) return;
-    const shown = route.presentation ? artworkRouteMedia(route, item) : null;
-    const release = await prepareArtworkMedia(item, controller.signal,
-      preview ? shown?.preview || CatalogLogic.previewMedia(item) : undefined, route);
-    try {
+  const waiting = route.navigationWaiting = { direction, cancelled, showNow: null };
+  const surface = preview ? quickPreview : typeof main === 'undefined' ? null : main;
+  surface?.classList?.add('artwork-loading');
+  try {
+    for (let round = 0; round < 8; round++) {
+      const next = await route.engine.move(direction);
       if (cancelled()) return;
-      // Detail warming and source evidence can change while pixels decode.
-      // Re-read the canonical group and eligibility before showing anything.
-      route.engine.sync?.();
-      item = route.engine.items?.find(entry => CatalogLogic.sameWork(entry, next)) ||
-        route.warmed.get(next.key) || item;
-      if (route.isAllowed && !route.isAllowed(item) || current && CatalogLogic.sameWork(current, item)) continue;
-      const replacement = tab?.kind === 'detail' ? { id: tab.id, kind: 'detail', title: item.title, item,
-        rating: ratingFilterFor(item), searchQuery: tab.searchQuery, artworkRoute: route,
-        preview: tab.preview, pinned: tab.pinned, items: [], errors: {}, page: 0,
-        scrollTop: 0, loading: false, selectedSources: [...defaultSources] } : null;
-      if (preview) {
-        const presentation = route.presentation ? artworkRouteMedia(route, item) : null;
-        const url = presentation?.preview || CatalogLogic.previewMedia(item);
-        if (!url) {
-          closeQuickPreview(route);
-          if (replacement) activate(tab.id, true, replacement);
-          else openDetail(item, { artworkRoute: route });
-          return;
-        }
-        if (replacement && tab.artworkRoute === route) activate(tab.id, true, replacement, true);
-        openQuickPreview({ item, url, route, image: { currentSrc: imageLoader.cached(url)?.blobUrl ||
-          imageLoader.cached(presentation?.thumbnail || item.thumbnail)?.blobUrl || '' } },
-          quickPreview.classList.contains('fullscreen') ? 'fullscreen' : 'window');
-      } else {
-        // Arrow browsing always stays in the current viewer, including pinned tabs.
-        activate(tab.id, true, replacement);
-        if (typeof main !== 'undefined' && !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-          main.querySelector('.detail-image img[src]')?.animate?.([{ opacity: .65 }, { opacity: 1 }],
-            { duration: 140, easing: 'ease-out' });
+      if (!next) {
+        restoreDisplayed();
+        if (route.engine.state.error) toast('Could not load the next artwork. Try again later.');
+        return;
       }
-      return;
-    } finally { release?.(); }
+      let item = route.warmed.get(next.key) || next;
+      const current = preview ? quickPreviewWork : tab?.item;
+      if (current && CatalogLogic.sameWork(current, item)) return;
+      const shown = route.presentation ? artworkRouteMedia(route, item) : null;
+      const preparing = prepareArtworkMedia(item, controller.signal,
+        preview ? shown?.preview || CatalogLogic.previewMedia(item) : undefined, route);
+      let prepared = false;
+      const release = await Promise.race([preparing.then(release => { prepared = true; return release; }),
+        new Promise(resolve => { waiting.showNow = resolve; })]);
+      waiting.showNow = null;
+      try {
+        if (cancelled()) return;
+        // Detail warming and source evidence can change while pixels decode.
+        // Re-read the canonical group and eligibility before showing anything.
+        route.engine.sync?.();
+        item = route.engine.items?.find(entry => CatalogLogic.sameWork(entry, next)) ||
+          route.warmed.get(next.key) || item;
+        if (route.isAllowed && !route.isAllowed(item) || current && CatalogLogic.sameWork(current, item)) continue;
+        const replacement = tab?.kind === 'detail' ? { id: tab.id, kind: 'detail', title: item.title, item,
+          rating: ratingFilterFor(item), searchQuery: tab.searchQuery, artworkRoute: route,
+          preview: tab.preview, pinned: tab.pinned, items: [], errors: {}, page: 0,
+          scrollTop: 0, loading: false, selectedSources: [...defaultSources] } : null;
+        if (preview) {
+          const presentation = route.presentation ? artworkRouteMedia(route, item) : null;
+          const url = presentation?.preview || CatalogLogic.previewMedia(item);
+          if (!url) {
+            closeQuickPreview(route);
+            if (replacement) activate(tab.id, true, replacement);
+            else openDetail(item, { artworkRoute: route });
+            return;
+          }
+          if (replacement && tab.artworkRoute === route) activate(tab.id, true, replacement, true);
+          openQuickPreview({ item, url, route, image: { currentSrc: imageLoader.cached(url)?.blobUrl ||
+            imageLoader.cached(presentation?.thumbnail || item.thumbnail)?.blobUrl || '' } },
+            quickPreview.classList.contains('fullscreen') ? 'fullscreen' : 'window');
+        } else {
+          // Arrow browsing always stays in the current viewer, including pinned tabs.
+          activate(tab.id, true, replacement);
+          if (typeof main !== 'undefined' && !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+            main.querySelector('.detail-image img[src]')?.animate?.([{ opacity: .65 }, { opacity: 1 }],
+              { duration: 140, easing: 'ease-out' });
+        }
+        return;
+      } finally {
+        if (prepared) release?.();
+        else void preparing.then(release => {
+          // The artwork was opened before its preview arrived. Fill the empty frame.
+          if (!controller.signal.aborted) for (const img of surface?.querySelectorAll?.('img[data-preview-url]') || []) {
+            const entry = !img.getAttribute('src') && imageLoader.cached(img.dataset.previewUrl);
+            if (entry) imageLoader.reveal(img, entry.blobUrl, true);
+          }
+          release?.();
+        });
+      }
+    }
+    restoreDisplayed();
+  } finally {
+    if (route.navigationWaiting === waiting) {
+      route.navigationWaiting = null;
+      surface?.classList?.remove('artwork-loading');
+    }
   }
-  restoreDisplayed();
 }
 
 function openDetail(item, options = {}) {
@@ -4580,24 +4612,35 @@ function quickPreviewBoundScale(value) {
   return scale < 1.01 ? 1 : scale;
 }
 
-function quickPreviewClampPan(view, width, height) {
+// Fitting a comic strip to the window height leaves a ribbon that neither can be
+// read nor zoomed enough. Such a picture takes a readable width and scrolls.
+function quickPreviewLongSize(width, height, viewportWidth, viewportHeight, fullscreen) {
+  if (!(width > 0) || height < width * 2.5 ||
+      quickPreviewFitSize(width, height, viewportWidth, viewportHeight, fullscreen).width >= 480) return null;
+  const imageWidth = Math.round(Math.min(900, fullscreen ? viewportWidth : Math.min(viewportWidth * .9, viewportWidth - 32)));
+  const imageHeight = Math.round(imageWidth * height / width);
+  return { imageWidth, imageHeight, width: fullscreen ? viewportWidth : imageWidth,
+    height: fullscreen ? viewportHeight : Math.round(Math.min(imageHeight, viewportHeight * .88, viewportHeight - 32)) };
+}
+
+function quickPreviewClampPan(view, width, height, viewWidth = width, viewHeight = height) {
   const scale = Math.max(1, Math.min(6, view.scale));
-  const limitX = Math.max(0, width * (scale - 1) / 2);
-  const limitY = Math.max(0, height * (scale - 1) / 2);
+  const limitX = Math.max(0, (width * scale - viewWidth) / 2);
+  const limitY = Math.max(0, (height * scale - viewHeight) / 2);
   return {
     scale,
-    x: scale === 1 ? 0 : Math.max(-limitX, Math.min(limitX, view.x)),
-    y: scale === 1 ? 0 : Math.max(-limitY, Math.min(limitY, view.y))
+    x: limitX ? Math.max(-limitX, Math.min(limitX, view.x)) : 0,
+    y: limitY ? Math.max(-limitY, Math.min(limitY, view.y)) : 0
   };
 }
 
-function quickPreviewZoomAt(view, nextScale, pointX, pointY, width, height) {
+function quickPreviewZoomAt(view, nextScale, pointX, pointY, width, height, viewWidth, viewHeight) {
   // Snap to 100% only on the way out, so that small touchpad steps can add up.
   const scale = nextScale > view.scale ? Math.min(6, nextScale) : quickPreviewBoundScale(nextScale);
   const ratio = scale / view.scale;
   return quickPreviewClampPan({ scale,
     x: pointX - (pointX - view.x) * ratio,
-    y: pointY - (pointY - view.y) * ratio }, width, height);
+    y: pointY - (pointY - view.y) * ratio }, width, height, viewWidth, viewHeight);
 }
 
 function paintQuickPreview(instant = false) {
@@ -4607,8 +4650,10 @@ function paintQuickPreview(instant = false) {
   const video = image.tagName === 'VIDEO';
   const fullscreen = quickPreview.classList.contains('fullscreen');
   const gallery = quickPreview.querySelector('.quick-preview-gallery');
-  const size = quickPreviewFitSize(image.videoWidth || image.naturalWidth || Number(image.dataset.previewWidth),
-    image.videoHeight || image.naturalHeight || Number(image.dataset.previewHeight), innerWidth, innerHeight, fullscreen);
+  const natural = [image.videoWidth || image.naturalWidth || Number(image.dataset.previewWidth),
+    image.videoHeight || image.naturalHeight || Number(image.dataset.previewHeight)];
+  const long = video ? null : quickPreviewLongSize(...natural, innerWidth, innerHeight, fullscreen);
+  const size = long || quickPreviewFitSize(...natural, innerWidth, innerHeight, fullscreen);
   stage.style.width = fullscreen ? '100%' : `${size.width}px`;
   stage.style.height = fullscreen ? '100%' : `${size.height}px`;
   if (gallery && globalThis.DartPreviewGallery) {
@@ -4623,7 +4668,19 @@ function paintQuickPreview(instant = false) {
     }
   }
   if (video) { quickPreviewView = { scale: 1, x: 0, y: 0 }; return; }
-  quickPreviewView = quickPreviewClampPan(quickPreviewView, image.clientWidth, image.clientHeight);
+  if (long) {
+    stage.style.setProperty('--long-image-width', `${long.imageWidth}px`);
+    stage.style.setProperty('--long-image-height', `${long.imageHeight}px`);
+    // Reading starts at the top. A sharper copy or a resized window may change the
+    // proportions, so keep the line being read rather than the distance to the middle.
+    const before = stage.classList.contains('long-image') && quickPreviewLong, { scale, y } = quickPreviewView;
+    const above = before ? ((before.imageHeight * scale - before.height) / 2 - y) / before.imageHeight : 0;
+    quickPreviewView = { ...quickPreviewView, y: (long.imageHeight * scale - long.height) / 2 - above * long.imageHeight };
+    quickPreviewLong = long;
+  }
+  stage.classList.toggle('long-image', !!long);
+  quickPreviewView = long ? quickPreviewClampPan(quickPreviewView, long.imageWidth, long.imageHeight, long.width, long.height)
+    : quickPreviewClampPan(quickPreviewView, image.clientWidth, image.clientHeight);
   stage.classList.toggle('zoomed', quickPreviewView.scale > 1.01);
   stage.classList.toggle('panning', !!quickPreviewDrag);
   image.style.transitionDuration = instant || quickPreviewDrag ? '0s' : '';
@@ -4658,7 +4715,8 @@ function zoomQuickPreview(nextScale, clientX, clientY) {
   const previousScale = quickPreviewView.scale;
   const image = stage.querySelector('.quick-preview-image');
   quickPreviewView = quickPreviewZoomAt(quickPreviewView, nextScale,
-    pointX, pointY, image?.clientWidth || bounds.width, image?.clientHeight || bounds.height);
+    pointX, pointY, image?.clientWidth || bounds.width, image?.clientHeight || bounds.height,
+    ...(stage.classList.contains('long-image') ? [stage.clientWidth, stage.clientHeight] : []));
   paintQuickPreview();
   if (Math.abs(quickPreviewView.scale - previousScale) > 0.0001) showQuickPreviewZoom();
 }
@@ -4724,7 +4782,7 @@ function renderQuickPreviewGallery() {
 
 async function prepareQuickPreviewGalleryPage(url, signal, priority = 'foreground') {
   if (CatalogLogic.videoMimeType(url)) return { url };
-  // A page the user opened has the 25-second media limit; only warm-up gives up earlier.
+  // A page the user opened has the shared media limit; only warm-up gives up earlier.
   const bounded = priority === 'background' ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : signal;
   const release = imageLoader.pin(url);
   const check = () => { if (bounded.aborted) throw new DOMException('Preview cancelled', 'AbortError'); };
@@ -4843,7 +4901,8 @@ function openQuickPreview({ item, image, url, route, galleryPage = null }, mode 
       <button type="button" data-preview-action="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
       <button type="button" data-preview-action="fit" title="Fit image" aria-label="Fit image" disabled>↺</button>
     </div>
-    <span class="quick-preview-zoom" aria-live="off">100%</span>`}
+    <span class="quick-preview-zoom" aria-live="off">100%</span>
+    <div class="quick-preview-image-error" role="status" hidden><span>Could not load this image.</span> <button type="button" data-preview-action="image-retry">Retry</button></div>`}
     <button type="button" class="quick-preview-close" data-preview-action="close" title="Close preview" aria-label="Close preview">×</button>
     <div class="quick-preview-actions">${savedWorkButton(item, 'likes', true)}${savedWorkButton(item, 'bookmarks', true)}${artworkMoreButton(item)}</div>
   </div>${typeof quickPreviewGallery !== 'undefined' && quickPreviewGallery ? quickPreviewGalleryMarkup() : ''}`;
@@ -4914,7 +4973,7 @@ function openQuickPreview({ item, image, url, route, galleryPage = null }, mode 
           let blob;
           try { blob = await readMediaBlob(requestedUrl, controller.signal, { priority: 'foreground' }); }
           catch (error) {
-            if (error.name === 'AbortError' || renewed || !await renew()) throw error;
+            if (controller.signal.aborted || renewed || !await renew()) throw error;
             blob = await readMediaBlob(requestedUrl, controller.signal, { priority: 'foreground' });
           }
           if (controller.signal.aborted) return;
@@ -4928,7 +4987,11 @@ function openQuickPreview({ item, image, url, route, galleryPage = null }, mode 
         imageLoader.adopt(quickPreview);
         paintQuickPreview(true);
         globalThis.DartUpscale?.applyVisible();
-      } catch { /* Keep the available preview when full media is unavailable. */ }
+      } catch {
+        // Keep the available preview, but never let it pass for the full picture.
+        if (controller.signal.aborted || !quickPreview.open || generation !== quickPreviewGeneration) return;
+        quickPreview.querySelector('.quick-preview-image-error').hidden = false;
+      }
     })();
   }
 }
@@ -6926,7 +6989,7 @@ function renderDetailImage(item, url, index, route = null, presentation = null, 
   const preview = imageLoader.cached(url)?.blobUrl ||
     (previewUrl ? imageLoader.cached(previewUrl)?.blobUrl : '');
   const size = longDetailImageSize(url, previewUrl);
-  return `<div class="detail-image${size ? ' long-image' : ''}"${size ? ` style="aspect-ratio: ${size.width} / ${size.height}"` : ''}><img data-action="zoom-image" data-image-url="${escapeHtml(url)}"${previewUrl ? ` data-preview-url="${escapeHtml(previewUrl)}"` : ''}${preview ? ` src="${escapeHtml(preview)}"` : ''} alt="${escapeHtml(item.title)}" role="button" tabindex="0" aria-label="Увеличить изображение: ${escapeHtml(item.title)}" decoding="async" draggable="false"><span class="image-fail">Изображение недоступно</span></div>`;
+  return `<div class="detail-image${size ? ' long-image' : ''}"${size ? ` style="aspect-ratio: ${size.width} / ${size.height}"` : ''}><img data-action="zoom-image" data-image-url="${escapeHtml(url)}"${previewUrl ? ` data-preview-url="${escapeHtml(previewUrl)}"` : ''}${preview ? ` src="${escapeHtml(preview)}"` : ''} alt="${escapeHtml(item.title)}" role="button" tabindex="0" aria-label="Увеличить изображение: ${escapeHtml(item.title)}" decoding="async" draggable="false"><span class="image-fail" role="status"><span>Could not load this image.</span> <button type="button" data-action="image-retry">Retry</button></span></div>`;
 }
 
 function longDetailImageSize(url, previewUrl) {
@@ -7214,7 +7277,12 @@ function renderSettings() {
           </div><p class="settings-hint">Выбор применяется сразу и сохраняется на этом компьютере.</p></div>
         <div class="settings-card"><h2>Video playback</h2>
           <label class="settings-toggle"><input type="checkbox" name="videoSound" ${viewerPreferences.videoSound ? 'checked' : ''}><span><strong>Open videos with sound</strong><small>Applies to artwork pages, quick preview and fullscreen. Hover previews stay silent.</small></span></label>
-        </div>` : ''}
+        </div>
+        <div class="settings-card"><h2>Mouse wheel in the viewer</h2><p>Applies to quick preview and fullscreen, on artworks with one page and with several. Hold Shift for the other action. Ctrl + wheel always zooms. Very tall pictures scroll.</p>
+          <label class="language-picker">Wheel action<select name="viewerWheel" aria-label="Mouse wheel in the viewer">
+            <option value="zoom" ${viewerPreferences.wheel === 'pages' ? '' : 'selected'}>Zoom</option>
+            <option value="pages" ${viewerPreferences.wheel === 'pages' ? 'selected' : ''}>Turn pages</option>
+          </select></label></div>` : ''}
         ${section === 'language' ? `<div class="settings-card"><h2 class="settings-heading">${svg('language')}<span>Язык интерфейса</span></h2><p>Выберите язык интерфейса. Названия работ, имена авторов и поисковые теги остаются на языке источника.</p>
           <label class="language-picker">Язык<select name="interfaceLanguage" aria-label="Язык интерфейса">
             <option value="en" ${contentPreferences.language === 'en' ? 'selected' : ''}>English</option>
@@ -7615,6 +7683,12 @@ const imageLoader = {
     this.queue.push({ images: new Set([img]), url, key, generation: this.generation });
     if (drain) this.drain();
   },
+  retry(img, item) {
+    sankakuMediaRecovery.forgetFailures(item);
+    img.closest('.detail-image')?.classList.remove('failed');
+    this.visible.add(img);
+    this.enqueue(img);
+  },
   async drain() {
     if (!this.queue.length || this.active >= 4) return;
     const bounds = main.getBoundingClientRect();
@@ -7661,7 +7735,7 @@ const imageLoader = {
           let blob;
           try { blob = await readMediaBlob(requestedUrl, controller.signal, { priority }); }
           catch (error) {
-            if (error.name === 'AbortError' || renewed || !await recover()) throw error;
+            if (controller.signal.aborted || renewed || !await recover()) throw error;
             blob = await readMediaBlob(requestedUrl, controller.signal, { priority });
           }
           if (controller.signal.aborted || job.generation !== this.generation) return;
@@ -7697,8 +7771,10 @@ const imageLoader = {
             this.queue.push(job);
           } else if (!cancelled)
             for (const img of job.images)
+              // A card may keep its preview. An opened artwork has to say that the
+              // full picture is missing, or the blurry preview passes for it.
               if (img.isConnected && this.key(img.dataset.imageUrl) === key &&
-                  !img.getAttribute('src'))
+                  (!img.getAttribute('src') || img.closest('.detail-image')))
                 img.closest('.card-art, .detail-image')?.classList.add('failed');
         } finally {
           if (releasePixels) {
@@ -8126,11 +8202,14 @@ quickPreview.addEventListener('wheel', event => {
   if (!recommendationTagMenu.hidden || event.target.closest?.('input, textarea, select, [contenteditable], [role="slider"]')) return;
   const stage = quickPreview.querySelector('.quick-preview-stage');
   if (!stage) return;
-  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1);
+  // Windows turns Shift + wheel into a horizontal scroll.
+  const delta = (event.shiftKey && !event.deltaY ? event.deltaX : event.deltaY) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1);
   const action = DartPreviewGallery.wheelMode({ length: quickPreviewGallery?.state.length || 1,
-    scale: quickPreviewView.scale, ctrlKey: event.ctrlKey || event.metaKey, video: !!stage.querySelector('video') });
+    scale: quickPreviewView.scale, ctrlKey: event.ctrlKey || event.metaKey, shiftKey: event.shiftKey,
+    video: !!stage.querySelector('video'), long: stage.classList.contains('long-image'), wheel: viewerPreferences.wheel });
   if (action === 'native') return;
   event.preventDefault();
+  if (action === 'none') return;
   if (action === 'page') {
     const direction = quickPreviewGalleryWheel?.(delta, performance.now());
     if (direction) moveQuickPreviewGallery(direction);
@@ -8145,7 +8224,9 @@ quickPreview.addEventListener('pointerdown', event => {
   const stage = event.target.closest?.('.quick-preview-stage');
   if (!stage || event.target.closest?.('button') || ![0, 1].includes(event.button)) return;
   if (event.button === 1) event.preventDefault();
-  if (quickPreview.querySelector('video') || quickPreviewView.scale <= 1 || quickPreviewDrag) return;
+  quickPreviewDragged = false;
+  if (quickPreview.querySelector('video') || quickPreviewDrag ||
+      quickPreviewView.scale <= 1 && !stage.classList.contains('long-image')) return;
   event.preventDefault();
   quickPreviewDrag = { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY,
     x: quickPreviewView.x, y: quickPreviewView.y, moved: false };
@@ -8154,7 +8235,7 @@ quickPreview.addEventListener('pointermove', event => {
   if (!quickPreviewDrag || event.pointerId !== quickPreviewDrag.pointerId) return;
   if (!quickPreviewDrag.moved) {
     if (Math.hypot(event.clientX - quickPreviewDrag.clientX, event.clientY - quickPreviewDrag.clientY) <= 8) return;
-    quickPreviewDrag.moved = true;
+    quickPreviewDrag.moved = quickPreviewDragged = true;
     event.target.closest?.('.quick-preview-stage')?.setPointerCapture(event.pointerId);
   }
   quickPreviewView = { ...quickPreviewView,
@@ -8178,7 +8259,7 @@ quickPreview.addEventListener('auxclick', event => {
 quickPreview.addEventListener('click', event => {
   const previewAction = event.target.closest?.('button[data-preview-action]')?.dataset.previewAction;
   if (previewAction) {
-    if (previewAction === 'retry' || previewAction === 'gallery-retry') sankakuMediaRecovery.forgetFailures(quickPreviewWork);
+    if (['retry', 'gallery-retry', 'image-retry'].includes(previewAction)) sankakuMediaRecovery.forgetFailures(quickPreviewWork);
     if (previewAction === 'close') closeQuickPreview();
     else if (previewAction === 'gallery-previous') moveQuickPreviewGallery(-1);
     else if (previewAction === 'gallery-next') moveQuickPreviewGallery(1);
@@ -8188,6 +8269,11 @@ quickPreview.addEventListener('click', event => {
     else if (previewAction === 'zoom-out') zoomQuickPreviewFromCenter(quickPreviewView.scale / 1.5);
     else if (previewAction === 'retry') openQuickPreview({ item: quickPreviewWork,
       url: quickPreview.querySelector('video').dataset.videoUrl, route: quickPreviewRoute }, quickPreview.classList.contains('fullscreen') ? 'fullscreen' : 'window');
+    else if (previewAction === 'image-retry') {
+      const image = quickPreview.querySelector('.quick-preview-image');
+      openQuickPreview({ item: quickPreviewWork, image, url: image.dataset.imageUrl, route: quickPreviewRoute },
+        quickPreview.classList.contains('fullscreen') ? 'fullscreen' : 'window');
+    }
     return;
   }
   const button = event.target.closest?.('button[data-action]');
@@ -8199,7 +8285,7 @@ quickPreview.addEventListener('click', event => {
     const bounds = quickPreview.getBoundingClientRect();
     if (event.clientX < bounds.left || event.clientX > bounds.right ||
         event.clientY < bounds.top || event.clientY > bounds.bottom) closeQuickPreview();
-  } else if (quickPreview.classList.contains('fullscreen') && quickPreviewView.scale <= 1.01 &&
+  } else if (quickPreview.classList.contains('fullscreen') && quickPreviewView.scale <= 1.01 && !quickPreviewDragged &&
       event.target === quickPreview.querySelector('.quick-preview-stage')) {
     closeQuickPreview();
   }
@@ -8219,7 +8305,8 @@ document.addEventListener('keydown', event => {
   const action = DartArtworkNavigation.shortcut(event, shortcutFocus, blocked);
   if (!action) return;
   const route = quickPreview.open ? quickPreviewRoute : tab.artworkRoute;
-  if (!route || event.repeat && route.engine.state.busy) return;
+  // A held key waits for the picture on its way, so it never runs past one.
+  if (!route || event.repeat && (route.engine.state.busy || route.navigationWaiting)) return;
   event.preventDefault(); event.stopImmediatePropagation();
   if (action === 'like') void toggleSavedWork(quickPreview.open ? quickPreviewWork : tab.item, 'likes');
   else if (action === 'bookmark') void toggleSavedWork(quickPreview.open ? quickPreviewWork : tab.item, 'bookmarks');
@@ -8236,11 +8323,15 @@ document.addEventListener('keydown', event => {
   }
   if (quickPreview.open) {
     if(!recommendationTagMenu.hidden)return;
-    const galleryDirection = typeof quickPreviewGallery !== 'undefined' && quickPreviewGallery &&
-      DartPreviewGallery.shortcut(event, document.activeElement);
-    if (galleryDirection) {
+    const vertical = typeof quickPreviewGallery !== 'undefined' && DartPreviewGallery.shortcut(event, document.activeElement);
+    if (vertical && quickPreviewGallery) {
       event.preventDefault(); event.stopImmediatePropagation();
-      moveQuickPreviewGallery(galleryDirection);
+      moveQuickPreviewGallery(vertical);
+    } else if (vertical && quickPreview.querySelector('.quick-preview-stage.long-image')) {
+      // W/S and the vertical arrows turn pages; a single long picture scrolls.
+      event.preventDefault(); event.stopImmediatePropagation();
+      quickPreviewView = { ...quickPreviewView, y: quickPreviewView.y - vertical * quickPreview.clientHeight * .7 };
+      paintQuickPreview();
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -8577,6 +8668,11 @@ main.addEventListener('change', event => {
       DartViewerPreferences.configureVideo(video, viewerPreferences, true);
     return;
   }
+  if (event.target.name === 'viewerWheel' && currentTab()?.kind === 'settings') {
+    viewerPreferences = DartViewerPreferences.normalize({ ...viewerPreferences, wheel: event.target.value });
+    saveViewerPreferences();
+    return;
+  }
   if (event.target.id === 'profile-transfer-file') {
     const file = event.target.files?.[0];
     if (file) void profileTransferController().choose(file).then(ready => {
@@ -8812,6 +8908,7 @@ main.addEventListener('click', event => {
   if (action === 'artwork-restore' && item) { void artworkActionsController().setHidden(item,false); return; }
   if (action === 'hidden-artworks-retry') { void artworkActionsController().load(); return; }
   if (action === 'hidden-artworks-more') { tab.hiddenArtworksOpen=true;tab.hiddenArtworkLimit=(tab.hiddenArtworkLimit||50)+50;render();return; }
+  if (action === 'image-retry') { imageLoader.retry(control.closest('.detail-image').querySelector('img'), tab.item); return; }
   if (action === 'video-retry') { void recoverDetailVideo(control.closest('.detail-video').querySelector('video'), true); return; }
   if (action === 'zoom-image' && tab?.kind === 'detail') {
     const artwork = quickPreviewArtworkAt(control, tab, itemIndex);

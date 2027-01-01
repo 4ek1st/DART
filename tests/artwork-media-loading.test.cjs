@@ -32,7 +32,7 @@ function fixture(t, { transportSlots = Infinity } = {}) {
     replaceWith(next) { this.isConnected = false; next.isConnected = true; media = next; }
     closest() { return null; }
   }
-  const preview = { open: false, contains:()=>false, classList: { toggle() {}, contains() { return false; } }, setAttribute() {},
+  const preview = { open: false, contains:()=>false, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } }, setAttribute() {},
     set innerHTML(html) { media = new Image(); media.isConnected = true; const src = html.match(/<img[^>]*\ssrc="([^"]*)"/); if (src) media.src = src[1]; },
     querySelector: () => media,
     querySelectorAll: selector => selector === 'video' ? [] : media ? [media] : [],
@@ -228,6 +228,22 @@ test('Space full image shares the media transport, preserves its poster until de
   f.context.closeQuickPreview();
   assert.equal(f.loader.pinned.size, 0);
   assert.equal(f.revoked.includes(visibleUrl), true, 'Closing the modal releases its held cache entry');
+});
+
+test('a full picture that cannot load is reported in the preview, while leaving it stays silent', async t => {
+  const f = fixture(t), notice = { hidden: true }; f.context.warmArtworkRoute = () => {};
+  const find = f.preview.querySelector; f.preview.querySelector = selector => selector === '.quick-preview-image-error' ? notice : find(selector);
+  let fail; f.context.readMediaBlob = (url, signal) => new Promise((resolve, reject) => { fail = reject;
+    signal.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { name: 'AbortError' })), { once: true }); });
+  const open = () => f.context.openQuickPreview({ item: f.item, image: { currentSrc: 'blob:poster' }, url: f.item.images[0], route: f.route });
+  open(); await tick(); f.context.closeQuickPreview(); await tick();
+  assert.equal(notice.hidden, true);
+  // Running out of time ends with the same AbortError as leaving, yet the viewer is still open.
+  for (const error of [new Error('Image unavailable'), Object.assign(new Error('Cancelled'), { name: 'AbortError' })]) {
+    notice.hidden = true; open(); await tick(); fail(error); await tick();
+    assert.equal(f.media.src, 'blob:poster');
+    assert.equal(notice.hidden, false);
+  }
 });
 
 test('replacing or closing a cold Space preview cancels old consumers and never paints stale full pixels', async t => {

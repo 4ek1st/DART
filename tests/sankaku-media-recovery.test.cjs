@@ -56,7 +56,7 @@ test('renewed signed media also updates stored grouping evidence so regrouping c
   assert(!logic.groupWorks([renewed])[0].images.includes(full));
 });
 
-function harness({ expired = true, failDetail = false, source = 'sankaku', count = 1, detail, media } = {}) {
+function harness({ expired = true, failDetail = false, source = 'sankaku', count = 1, detail, media, preview = '', opened = false, available = () => false } = {}) {
   const item = { key: `${source}:AbC`, source, id: 'AbC', thumbnail: expired ? old : fresh,
     images: [full], memberKeys: [`${source}:AbC`, 'rule34:2'] };
   if (source !== 'sankaku') item.thumbnail = 'https://cdn.donmai.us/a.jpg';
@@ -64,8 +64,9 @@ function harness({ expired = true, failDetail = false, source = 'sankaku', count
   const refreshedUrl = expired ? fresh : fresh.replace('token=fresh', 'token=renewed');
   const tab = { kind: 'likes', items: likes };
   const images = Array.from({ length: count }, () => ({
-    dataset: { imageUrl: item.thumbnail }, isConnected: true, src: '', failed: false,
+    dataset: { imageUrl: item.thumbnail }, isConnected: true, src: preview, failed: false,
     closest(selector) { return selector.includes('data-work-key') ? { dataset: { workKey: item.key } } :
+      selector === '.detail-image' && !opened ? null :
       { classList: { add: () => { this.failed = true; }, remove: () => { this.failed = false; } } }; },
     getAttribute(name) { return name === 'src' ? this.src : null; },
     getBoundingClientRect: () => ({ top: 0, bottom: 100 })
@@ -83,7 +84,7 @@ function harness({ expired = true, failDetail = false, source = 'sankaku', count
       if (failDetail) throw new Error('Temporarily unavailable');
       return { key: 'sankaku:AbC', source: 'sankaku', id: 'AbC', thumbnail: refreshedUrl, images: [renewedFull] }; },
     fetch: async (url, options) => { calls.push(url); await media?.(options.signal); const requested = new URL(url, 'http://local').searchParams.get('url');
-      const ok = requested === refreshedUrl;
+      const ok = requested === refreshedUrl || available(calls.length);
       return { ok, blob: async () => ({ size: 10 }) }; }
   });
   const app = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8');
@@ -168,6 +169,17 @@ test('an image that ran out of time is marked unavailable, while one the reader 
   assert.equal(left.images[0].failed, false);
 });
 
+test('an opened picture stuck on its preview says so, and Retry loads it; a feed card keeps its preview quietly', async () => {
+  const opened = harness({ source: 'danbooru', opened: true, preview: 'blob:preview', available: call => call > 1 }); await opened.run();
+  assert.equal(opened.images[0].src, 'blob:preview');
+  assert.equal(opened.images[0].failed, true, 'a blurry preview must not pass for the full picture');
+  opened.loader.retry(opened.images[0], opened.item); await opened.run();
+  assert.equal(opened.images[0].src, 'blob:loaded');
+  assert.equal(opened.images[0].failed, false);
+  const card = harness({ source: 'danbooru', preview: 'blob:preview' }); await card.run();
+  assert.equal(card.images[0].failed, false);
+});
+
 test('leaving Liked releases the image slots at once while Sankaku is still answering', async () => {
   let answer; const gate = new Promise(resolve => { answer = resolve; });
   const probe = harness({ detail: () => gate });
@@ -195,17 +207,17 @@ test('an explicit retry asks Sankaku again, while automatic readers keep the pau
   assert.equal(probe.requests.length, 2, 'a good answer is still reused');
 });
 
-test('both Retry buttons of the preview forget a stored failure before trying again', () => {
+test('every Retry button of the preview forgets a stored failure before trying again', () => {
   const app = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8'), work = { key: 'sankaku:AbC' }, steps = [];
   let click;
   const context = vm.createContext({ quickPreviewWork: work, quickPreviewRoute: null,
     quickPreview: { addEventListener(type, run) { click = run; }, classList: { contains: () => false },
-      querySelector: () => ({ dataset: { videoUrl: 'https://example.test/a.mp4' } }) },
+      querySelector: () => ({ dataset: { videoUrl: 'https://example.test/a.mp4', imageUrl: 'https://example.test/a.png' } }) },
     sankakuMediaRecovery: { forgetFailures: item => steps.push(item === work ? 'forget' : 'wrong work') },
-    quickPreviewGallery: { retry: () => steps.push('gallery') }, openQuickPreview: () => steps.push('video') });
+    quickPreviewGallery: { retry: () => steps.push('gallery') }, openQuickPreview: ({ url }) => steps.push(url.endsWith('mp4') ? 'video' : 'image') });
   const start = app.indexOf("quickPreview.addEventListener('click'");
   vm.runInContext(app.slice(start, app.indexOf("\ndocument.addEventListener('keydown'", start)), context);
-  for (const previewAction of ['gallery-retry', 'retry'])
+  for (const previewAction of ['gallery-retry', 'retry', 'image-retry'])
     click({ target: { closest: () => ({ dataset: { previewAction } }) } });
-  assert.deepEqual(steps, ['forget', 'gallery', 'forget', 'video']);
+  assert.deepEqual(steps, ['forget', 'gallery', 'forget', 'video', 'forget', 'image']);
 });

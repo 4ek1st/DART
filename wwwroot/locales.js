@@ -21,6 +21,11 @@ NSFW ratings|Рейтинги NSFW|NSFW-Bewertungen
 Right-click to choose Q and NSFW|Правый клик — выбор Q и NSFW|Rechtsklick zur Auswahl von Q und NSFW
 No NSFW ratings selected. Right-click NSFW to enable Q or NSFW.|Рейтинги NSFW выключены. Нажмите правой кнопкой на NSFW и включите Q или NSFW.|Keine NSFW-Bewertung ausgewählt. Aktiviere Q oder NSFW per Rechtsklick auf NSFW.
 Video playback|Воспроизведение видео|Videowiedergabe
+Mouse wheel in the viewer|Колёсико мыши в просмотре|Mausrad in der Ansicht
+Applies to quick preview and fullscreen, on artworks with one page and with several. Hold Shift for the other action. Ctrl + wheel always zooms. Very tall pictures scroll.|Действует в быстром и полноэкранном просмотре, одинаково для работ с одной и с несколькими страницами. Удерживайте Shift для второго действия. Ctrl + колёсико всегда приближает. Очень длинные изображения прокручиваются.|Gilt für Schnellvorschau und Vollbild, für Werke mit einer und mit mehreren Seiten. Umschalt gedrückt halten für die andere Aktion. Strg + Mausrad zoomt immer. Sehr hohe Bilder werden gescrollt.
+Wheel action|Действие колёсика|Aktion des Mausrads
+Zoom|Приближать|Zoomen
+Turn pages|Листать страницы|Seiten blättern
 Open videos with sound|Открывать видео со звуком|Videos mit Ton öffnen
 Applies to artwork pages, quick preview and fullscreen. Hover previews stay silent.|Применяется на странице работы, в быстром и полноэкранном просмотре. Превью при наведении остаются без звука.|Gilt für Werkseiten, Schnellvorschau und Vollbild. Vorschauen beim Darüberfahren bleiben stumm.
 Profile transfer|Перенос профиля|Profilübertragung

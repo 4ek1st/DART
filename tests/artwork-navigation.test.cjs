@@ -312,6 +312,30 @@ test('a reverse request cancels preparation after a newly known target was skipp
   assert.equal(f.route.visitedKeys.has('rule34:3'), false);
 });
 
+test('pressing Next again while an artwork loads shows that artwork instead of passing over it', async () => {
+  const f = artworkTransitionFixture(), release = f.hold('rule34:2');
+  const first = f.context.moveArtwork(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.displayed, []);
+  await f.context.moveArtwork(1); await first;
+  assert.deepEqual(f.displayed.map(item => item.key), ['rule34:2']);
+  assert.deepEqual(f.released, [], 'its pixels keep loading for the opened viewer');
+  release(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.released, ['rule34:2']);
+  await f.context.moveArtwork(1);
+  assert.deepEqual(f.displayed.map(item => item.key), ['rule34:2', 'rule34:3']);
+});
+
+test('pressing Next while the next page loads does not add steps that skip its first works', async () => {
+  const f = artworkTransitionFixture(); let answer, moves = 0;
+  f.route.engine.move = async () => { moves++; await new Promise(resolve => { answer = resolve; }); return f.source.items[1]; };
+  const first = f.context.moveArtwork(1);
+  await f.context.moveArtwork(1); await f.context.moveArtwork(1);
+  answer(); await first;
+  assert.equal(moves, 1);
+  assert.deepEqual(f.displayed.map(item => item.key), ['rule34:2']);
+});
+
 test('media preparation commits the newest canonical metadata for an eligible target', async () => {
   const f = artworkTransitionFixture(), release = f.hold('rule34:2');
   const pending = f.context.moveArtwork(1);

@@ -50,12 +50,13 @@ internal static class CatalogReplyFixtureTests
     internal static async Task RunAsync()
     {
         await ImageCaching();
+        await ImageDelivery();
         await BrokenReplies();
         await EscapedTags();
         await SlowSuggestions();
         await SuggestionPacing();
         await TagCategories();
-        Console.WriteLine("Catalog replies: reusable thumbnails, broken replies, escaped tags, slow and paced suggestions, single tag lookup PASS");
+        Console.WriteLine("Catalog replies: reusable thumbnails, repeated and large pictures, broken replies, escaped tags, slow and paced suggestions, single tag lookup PASS");
     }
 
     private static async Task TagCategories()
@@ -207,6 +208,71 @@ internal static class CatalogReplyFixtureTests
         {
             Expect((await Search(service, "rain")).Items.Single().Key == "gelbooru:700", "an optional artist lookup must not cost the listing");
             Expect((await service.GetDetailAsync("gelbooru", "700", CancellationToken.None))?.Key == "gelbooru:700", "an optional tag lookup must not cost the work");
+        });
+    }
+
+    private sealed class BrokenBody(Exception? failure) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw new NotSupportedException();
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+        protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new Body(failure));
+        private sealed class Body(Exception? failure) : MemoryStream
+        {
+            private bool started;
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+            {
+                if (!started) { started = true; buffer.Span[0] = 1; return 1; }
+                if (failure is not null) throw failure;
+                await Task.Delay(Timeout.Infinite, token); return 0;
+            }
+        }
+    }
+
+    private static async Task ImageDelivery()
+    {
+        var asked = new Dictionary<string, int>();
+        static HttpResponseMessage Picture(HttpContent content)
+        { content.Headers.ContentType = new("image/gif"); return new(HttpStatusCode.OK) { Content = content }; }
+        async Task<HttpResponseMessage> Reply(Uri uri, CancellationToken token)
+        {
+            var name = Path.GetFileNameWithoutExtension(uri.AbsolutePath); int call;
+            lock (asked) call = asked[name] = asked.GetValueOrDefault(name) + 1;
+            if (name == "missing") return new(HttpStatusCode.NotFound);
+            if (name == "large") return Picture(new ByteArrayContent(new byte[45_000_000]));
+            if (name == "endless") { var body = new ByteArrayContent([1]); body.Headers.ContentLength = 2_000_000_000; return Picture(body); }
+            if (name == "down" || call == 1) switch (name)
+            {
+                case "down" or "connection": throw new HttpRequestException("neutral failure");
+                case "busy": return new(HttpStatusCode.ServiceUnavailable);
+                case "broken": return Picture(new BrokenBody(new IOException("neutral failure")));
+                case "silent": await Task.Delay(Timeout.Infinite, token); break;
+                case "stalled": return Picture(new BrokenBody(null));
+            }
+            return Picture(new ByteArrayContent("GIF89a"u8.ToArray()));
+        }
+        await With("Images", Reply, async (service, _) =>
+        {
+            service.ImageRetryDelay = TimeSpan.FromMilliseconds(5); service.ImageSilence = TimeSpan.FromMilliseconds(150);
+            async Task<(int Status, long Length)> Load(string name)
+            {
+                var context = new DefaultHttpContext(); context.Response.Body = new MemoryStream();
+                await service.WriteImageAsync($"https://cdn.donmai.us/original/{name}.gif", context);
+                return (context.Response.StatusCode, context.Response.Body.Length);
+            }
+            foreach (var name in new[] { "connection", "busy", "broken", "silent", "stalled" })
+            {
+                Expect(await Load(name) == (200, 6), "one failed download must be repeated: " + name);
+                Expect(asked[name] == 2, "a repeated download is bounded: " + name);
+            }
+            Expect(await Load("down") == (502, 0) && asked["down"] == 2, "a site that stays down must fail after one repeat");
+            Expect(await Load("missing") == (502, 0) && asked["missing"] == 1, "a missing file must not be asked for again");
+            Expect(await Load("large") == (200, 45_000_000), "a large animation must open");
+            Expect(await Load("endless") == (413, 0) && asked["endless"] == 1, "an unreasonable file must still be refused");
+            using var left = new CancellationTokenSource(20);
+            var closed = new DefaultHttpContext { RequestAborted = left.Token }; asked["silent"] = 0;
+            try { await service.WriteImageAsync("https://cdn.donmai.us/original/silent.gif", closed); Expect(false, "a closed page must stop its download"); }
+            catch (OperationCanceledException) { }
+            Expect(asked["silent"] == 1, "a closed page must not repeat its download");
         });
     }
 

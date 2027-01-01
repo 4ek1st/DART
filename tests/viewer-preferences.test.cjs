@@ -4,7 +4,9 @@ const prefs = require('../wwwroot/viewer-preferences.js');
 const logic = require('../wwwroot/catalog-logic.js');
 
 test('NSFW choices are independent, default to both, and never restrict All images or SFW', () => {
-  assert.deepEqual(prefs.normalize(), { nsfwRatings: { q: true, e: true }, videoSound: false });
+  assert.deepEqual(prefs.normalize(), { nsfwRatings: { q: true, e: true }, videoSound: false, wheel: 'zoom' });
+  assert.equal(prefs.normalize({ wheel: 'pages' }).wheel, 'pages');
+  assert.equal(prefs.normalize({ wheel: 'anything' }).wheel, 'zoom');
   for (const [q, e, rating] of [[true, true, 'explicit'], [true, false, 'questionable'],
     [false, true, 'explicit-only'], [false, false, 'none']]) {
     const saved = JSON.parse(JSON.stringify({ nsfwRatings: { q, e }, videoSound: true }));
@@ -14,7 +16,7 @@ test('NSFW choices are independent, default to both, and never restrict All imag
     assert.equal(prefs.normalize(saved).videoSound, true);
   }
   assert.deepEqual(prefs.normalize({ nsfwRatings: { q: false, e: 'false' }, videoSound: 'true' }),
-    { nsfwRatings: { q: false, e: true }, videoSound: false });
+    { nsfwRatings: { q: false, e: true }, videoSound: false, wheel: 'zoom' });
 });
 
 test('precise adult ratings filter Q and E consistently for all four catalogs', () => {
@@ -54,7 +56,7 @@ test('opening videos uses saved sound without resetting a manual mute during a r
 });
 
 test('viewer choices survive the same client-state cleanup used for session restore', () => {
-  const viewerPreferences = { nsfwRatings: { q: false, e: true }, videoSound: true };
+  const viewerPreferences = { nsfwRatings: { q: false, e: true }, videoSound: true, wheel: 'pages' };
   const state = logic.cleanClientState(JSON.parse(JSON.stringify({
     session: { tabs: [{ kind: 'search', rating: 'explicit' }], viewerPreferences }
   })));
@@ -95,7 +97,7 @@ test('changing adult choices invalidates only NSFW feeds, including detached vie
 test('sound and rating choices restore even when no saved tab can be reopened', () => {
   const fs = require('node:fs'), vm = require('./helpers/viewer-vm.cjs');
   const source = fs.readFileSync(require.resolve('../wwwroot/app.js'), 'utf8');
-  const viewerPreferences = { nsfwRatings: { q: false, e: true }, videoSound: true };
+  const viewerPreferences = { nsfwRatings: { q: false, e: true }, videoSound: true, wheel: 'pages' };
   const context = vm.createContext({ CatalogLogic: logic,
     localStorage: { getItem: () => JSON.stringify({ tabs: [], viewerPreferences }) } });
   const start = source.indexOf('function restoreSession(');
