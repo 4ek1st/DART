@@ -1,7 +1,7 @@
 (function(root) {
   'use strict';
   let worker, sequence = 0, profileSequence = 0, followSequence = 0, profile = null;
-  const jobs = new Map(), groupedReplies = new Map();
+  const jobs = new Map(), groupedReplies = new Map(), savedInputs = new Map();
   const followOwners = new WeakMap(), followReplies = new Map(), followInputs = new Map();
   const groupingRevision = items => root.CatalogLogic?.groupingRevision?.(items) || 0;
   const profileRevision = items => root.CatalogLogic?.recommendationInputVersion?.(items) ?? groupingRevision(items);
@@ -98,16 +98,22 @@
       if (!worker) {
         worker = new Worker('/catalog-worker.js');
         const fail = () => {
-          worker?.terminate(); worker = false; profile = null; groupedReplies.clear(); followReplies.clear(); followInputs.clear();
+          worker?.terminate(); worker = false; profile = null; groupedReplies.clear(); followReplies.clear(); followInputs.clear(); savedInputs.clear();
           for (const job of jobs.values()) job.reject(new Error('Catalog worker unavailable'));
           jobs.clear();
         };
         worker.addEventListener('message', ({ data }) => {
           const job = jobs.get(data.id);
           if (!job) return;
+          if (data.part) { (job.parts ||= []).push(data); return; }
           jobs.delete(data.id);
           try {
             if (data.error) throw new Error(data.error);
+            if (data.parts !== undefined) {
+              if (job.parts?.length !== data.parts) throw new Error('Incomplete catalog worker result');
+              data.value = job.parts.flatMap(entry => entry.part);
+              if (data.groupingEvidence) data.groupingEvidence.rows = job.parts.flatMap(entry => entry.evidence);
+            }
             const value = hydrate(data, job);
             const evidenceItems = Array.isArray(value) ? value : value?.items;
             if (data.groupingEvidence && Array.isArray(evidenceItems) && root.CatalogLogic?.restoreGroupingEvidence) {
@@ -138,6 +144,14 @@
         const message = { id, operation, args, ...(key ? { groupingCacheKey: key } : {}),
           ...(base ? { baseReplyId: base.id } : {}) };
         let reusedProfile = false, input;
+        // The bytes of a library are handed over once. Its grouping goes on
+        // with what the worker read from them, unless the caller changed it.
+        const saved = operation === 'savedEvidence' ? cacheKey(options.cacheKey) : '';
+        if (saved) { message.savedKey = saved; savedInputs.set(saved, id); }
+        else if (key && !follow) {
+          if (!attempt && options.savedInput && savedInputs.has(key)) { message.savedInput = savedInputs.get(key); message.args = [null, ...args.slice(1)]; }
+          savedInputs.delete(key);
+        }
         if (follow && root.CatalogLogic?.listPatch && Array.isArray(args[0])) {
           if (attempt) followInputs.delete(key);
           input = followInput(key, id, args[0]);
@@ -161,7 +175,7 @@
               inputRevision: follow ? 0 : groupingRevision(args[0]), profileId: message.profileId };
             jobs.set(id, job);
             timer = setTimeout(() => { jobs.delete(id); forget(job); reject(new Error('Catalog worker timeout')); }, 15000);
-            worker.postMessage(message);
+            worker.postMessage(message, options.transfer || []);
             if (input) {
               followInputs.delete(key); followInputs.set(key, input.sent);
               while (followInputs.size > 4) followInputs.delete(followInputs.keys().next().value);
@@ -171,7 +185,7 @@
           if (job) forget(job);
           // A stale/evicted base or profile gets one complete worker retry.
           // No sparse result is ever accepted against a different snapshot.
-          if (attempt || !worker || !(base || reusedProfile || input?.message.base !== undefined)) throw error;
+          if (attempt || !worker || !(base || reusedProfile || input?.message.base !== undefined || message.savedInput !== undefined)) throw error;
         } finally { clearTimeout(timer); jobs.delete(id); }
       }
     } catch { return fallback(); }

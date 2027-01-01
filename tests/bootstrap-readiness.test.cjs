@@ -10,7 +10,10 @@ function fixture() {
   const jobs = Object.fromEntries(['bookmarks', 'likes', 'follows', 'settings', 'content', 'session',
     'recommendations', 'viewed', 'hidden', 'tags', 'artworks', 'groups'].map(key => [key, deferred()]));
   const calls = [], frames = [];
-  const context = vm.createContext({
+  const render = () => calls.push(render.waiting('tab') ? 'frame' : 'results');
+  const context = vm.createContext({ render, refreshSavedWorks: {}, awaitsSavedGrouping: () => false,
+    warmSavedEvidence: async () => { calls.push('warmed'); },
+    currentTab: () => 'selected', startTab: tab => calls.push(`start ${tab}`),
     refreshBookmarks: () => jobs.bookmarks.promise, refreshLikes: () => jobs.likes.promise,
     refreshFollows: () => jobs.follows.promise, loadSettings: () => jobs.settings.promise,
     loadContentPreferences: () => jobs.content.promise, loadClientState: () => jobs.session.promise,
@@ -25,28 +28,55 @@ function fixture() {
     createTab: kind => calls.push(kind)
   });
   vm.runInContext(bootstrap, context);
-  return { jobs, calls, frames, start: () => vm.runInContext('bootstrapApplication()', context) };
+  return { jobs, calls, frames, render, context, start: () => vm.runInContext('bootstrapApplication()', context) };
 }
 
 test('an optional Favorites collection cannot delay the initial tab', async () => {
   const f = fixture(), started = f.start();
   for (const key of ['bookmarks', 'likes', 'follows', 'settings', 'content', 'session', 'recommendations', 'viewed', 'hidden']) f.jobs[key].resolve();
   await started;
-  assert.deepEqual(f.calls, ['restore', 'home']);
+  assert.deepEqual(f.calls, ['restore', 'home', 'results', 'start selected']);
   assert.equal(f.frames.length, 1);
   f.frames[0]();
-  assert.deepEqual(f.calls, ['restore', 'home', 'viewed']);
+  assert.deepEqual(f.calls, ['restore', 'home', 'results', 'start selected', 'viewed']);
   for (const key of ['tags', 'artworks', 'groups']) f.jobs[key].resolve();
+  await settle();
+  assert.equal(f.calls.at(-1), 'warmed', 'later likes are prepared after everything the screen needs');
 });
 
-test('visibility, saved identity, session and ranking inputs stay ahead of first results', async () => {
-  for (const held of ['bookmarks', 'likes', 'follows', 'settings', 'content', 'session', 'recommendations', 'viewed', 'hidden']) {
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('the tabs appear as soon as the session, settings and filters are known', async () => {
+  const f = fixture(), started = f.start();
+  for (const key of ['settings', 'content', 'session']) f.jobs[key].resolve();
+  await settle();
+  assert.deepEqual(f.calls, ['restore', 'home'], 'a large saved library must not hold the window empty');
+  assert.equal(f.render.waiting('tab'), true, 'only the frame may be painted yet');
+  for (const job of Object.values(f.jobs)) job.resolve();
+  await started;
+  assert.deepEqual(f.calls, ['restore', 'home', 'results', 'start selected']);
+});
+
+test('the session, settings and filters stay ahead of the tabs', async () => {
+  for (const held of ['settings', 'content', 'session']) {
     const f = fixture(), started = f.start();
     for (const [key, job] of Object.entries(f.jobs)) if (key !== held) job.resolve();
-    await new Promise(resolve => setImmediate(resolve));
+    await settle();
     assert.deepEqual(f.calls, [], `${held} must be ready before initial restoration`);
     f.jobs[held].resolve(); await started;
-    assert.deepEqual(f.calls, ['restore', 'home']);
+    assert.deepEqual(f.calls, ['restore', 'home', 'results', 'start selected']);
+  }
+});
+
+test('visibility, saved identity and ranking inputs stay ahead of first results', async () => {
+  for (const held of ['bookmarks', 'likes', 'follows', 'recommendations', 'viewed', 'hidden']) {
+    const f = fixture(), started = f.start();
+    for (const [key, job] of Object.entries(f.jobs)) if (key !== held) job.resolve();
+    await settle();
+    assert.deepEqual(f.calls, ['restore', 'home'], `${held} must be ready before the first results`);
+    assert.equal(f.render.waiting('tab'), true, `${held} must be ready before the first results`);
+    f.jobs[held].resolve(); await started;
+    assert.deepEqual(f.calls, ['restore', 'home', 'results', 'start selected']);
   }
 });
 

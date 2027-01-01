@@ -234,3 +234,17 @@ test('empty removals, unavailable workers and rejected warm results preserve ord
     assert.equal(f.context.likes.length, 0); assert.equal(f.messages.filter(value => /Не удалось/.test(value)).length, 0);
   }
 });
+
+test('a like during the first grouping of the library appears at once and starts no second pass over it', async () => {
+  const f = fixture(), existing = [work(1), work(2)], added = work(3), button = f.control(added);
+  f.context.setSavedWorks('likes', existing);
+  let grouped;
+  f.context.refreshSavedWorks.states.likes.grouping = new Promise(resolve => { grouped = resolve; });
+  const pending = f.context.toggleSavedWork(added, 'likes');
+  f.writes[0].resolve({ saved: true, previousRevision: 'v0', revision: 'v1' });
+  await pending;
+  assert.deepEqual(plain(f.context.likes.map(item => item.key)), [added.key, ...existing.map(item => item.key)]);
+  assert.equal(f.tasks.length, 0, 'the grouping under way takes the new like in');
+  assert.equal(button.disabled, false); assert.equal(f.messages.at(-1), 'Добавлено в понравившиеся');
+  grouped();
+});

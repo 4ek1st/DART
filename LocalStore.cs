@@ -172,7 +172,9 @@ internal sealed partial class LocalStore : ISankakuSessionStore
     private SettingsUpdate settings = new();
     private bool keysUnreadable;
 
-    public LocalStore(string? customDirectory = null)
+    public LocalStore(string? customDirectory = null) : this(customDirectory, deferLibrary: false) { }
+
+    internal LocalStore(string? customDirectory, bool deferLibrary)
     {
         directory = ResolveDirectory(customDirectory);
         Directory.CreateDirectory(directory);
@@ -190,8 +192,15 @@ internal sealed partial class LocalStore : ISankakuSessionStore
         favoriteTagsFile = Path.Combine(directory, "favorite-tags.json");
         favoriteTagsLockFile = Path.Combine(directory, "favorite-tags.lock");
         settingsFile = Path.Combine(directory, "settings.bin");
-        savedWorks = new SavedWorksStore(directory);
+        savedWorks = new SavedWorksStore(directory, deferLibrary);
         settings = ReadProtected<SettingsUpdate>(settingsFile, out keysUnreadable) ?? new();
+    }
+
+    // The page asks for both lists first, so they are prepared as well.
+    internal void OpenLibrary()
+    {
+        savedWorks.Open();
+        foreach (var collection in new[] { "bookmarks", "likes" }) _ = savedWorks.GetJsonSnapshot(collection);
     }
 
     internal static string ResolveDirectory(string? customDirectory) => customDirectory ??

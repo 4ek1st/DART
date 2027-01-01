@@ -317,7 +317,7 @@ function clearCatalogResponses() {
 async function requestJson(path, options = {}) {
   // Scheduling lanes use foreground/background, while Fetch only accepts
   // high/low/auto. Reloads and uncached requests still use the same transport.
-  const { priority, onPriorityChange, ...transportOptions } = options;
+  const { priority, onPriorityChange, onBytes, ...transportOptions } = options;
   const lane = priority || (options.method && !/^(GET|HEAD)$/i.test(options.method) ? 'foreground' : undefined);
   const sources = catalogRequestSources(path);
   return catalogTransport().run(async signal => {
@@ -327,13 +327,21 @@ async function requestJson(path, options = {}) {
       throw Object.assign(new Error(body.error || `HTTP ${response.status}`),
         { authRequired: !!body.authRequired, status: response.status, retryAt: body.retryAt });
     }
-    const result = await response.json();
+    const result = onBytes ? await readSharedJson(response, onBytes) : await response.json();
     if (Array.isArray(result) && /^\/api\/(likes|bookmarks)$/.test(path))
       Object.defineProperty(result, 'savedRevision', {
         value: response.headers?.get('X-DART-Saved-Revision') || '' });
     if (Array.isArray(result?.items)) result.items = CatalogLogic.filterCatalogItems(result.items);
     return result;
   }, options.signal, { priority: lane, onPriorityChange, group: sources.length ? [...sources, 'catalog'] : sources });
+}
+
+// The worker reads the same answer while this page still parses it. It takes
+// the bytes over, so a large library is neither copied nor requested twice.
+async function readSharedJson(response, onBytes) {
+  const bytes = await response.arrayBuffer(), text = new TextDecoder().decode(bytes);
+  await onBytes(bytes);
+  return JSON.parse(text);
 }
 
 function readMediaBlob(url, signal, options = {}) {
@@ -778,6 +786,9 @@ async function loadClientState() {
 }
 
 function startTab(tab) {
+  // Before the saved library is known nothing but the frame is painted. Catalog
+  // pages may already load behind it; every other view needs that library.
+  if (render.waiting?.(tab) && tab?.kind !== 'home' && tab?.kind !== 'search') return;
   if (tab?.kind === 'favorites') { tab.started = true; void favoritesController().load(tab); return; }
   if (!tab || tab.started) return;
   tab.started = true;
@@ -949,7 +960,7 @@ function activate(id, record = true, view = null, keepQuickPreview = false) {
   previous?.artworkRoute?.navigationController?.abort();
   previous?.artworkRoute?.warmController?.abort();
   if (previous) {
-    previous.scrollTop = main.scrollTop;
+    if (!render.frame) previous.scrollTop = main.scrollTop;
     delete previous.expiredFeedWorks;
     delete previous.expiredFeedTokens;
   }
@@ -1107,7 +1118,7 @@ function openTemporaryTab(kind, title, extra = {}, options = {}) {
   const temporary = !!options.temporary && !options.separate && tabPreferences.artworkTabs === 'preview';
   if (!temporary) return createTab(kind, title, extra, { background: !!options.background });
   const from = currentTab();
-  if (from) from.scrollTop = main.scrollTop;
+  if (from && !render.frame) from.scrollTop = main.scrollTop;
   const slot = tabs.find(tab => (tab.kind === 'search' || tab.kind === 'profile') && tab.preview && !tab.pinned);
   return createTab(kind, title, { ...extra, preview: true }, { replace: slot, background: !!options.background });
 }
@@ -1310,7 +1321,9 @@ function curationContext() {
   const cached = curationContext.snapshot;
   if (cached?.likes === likes && cached.preferences === contentPreferences &&
       cached.tagPreferences === recommendationTagPreferences) return cached.value;
-  const value = { liked: CatalogLogic.filterWorks(likes, contentPreferences),
+  const visible = curationContext.visible;
+  const value = { liked: visible?.likes === likes && visible.preferences === contentPreferences
+    ? visible.items : CatalogLogic.filterWorks(likes, contentPreferences),
     tagPreferences: recommendationTagPreferences, curation: contentPreferences.curation };
   curationContext.snapshot = { likes, preferences: contentPreferences,
     tagPreferences: recommendationTagPreferences, value };
@@ -1538,6 +1551,36 @@ function setSavedWorks(collection, items, changed = items) {
   scheduleRelatedKnownRefresh();
 }
 
+// Liked, Bookmarks and Recommendations show grouped works. After the first load
+// the grouping is still on its way; these views keep their frame until then.
+function awaitsSavedGrouping(tab) {
+  const collection = tab?.kind === 'bookmarks' ? 'bookmarks' : ['likes', 'recommendations'].includes(tab?.kind) ? 'likes' : '';
+  return !!(collection && refreshSavedWorks.states?.[collection]?.grouping);
+}
+
+// Groups the published library in the worker. The evidence of the other
+// collection goes first: the first screen needs it, this result it does not.
+async function groupSavedWorks(collection, received) {
+  const current = () => collection === 'likes' ? likes : bookmarks;
+  const revisionOf = items => CatalogLogic.groupingRevision?.(items) || 0;
+  const receivedRevision = revisionOf(received);
+  await Promise.allSettled(Object.values(refreshSavedWorks.states).map(state => state.pending));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const items = current(), revision = revisionOf(items);
+    // A confirmed like can have grouped the library in the meantime.
+    if (CatalogLogic.hasGrouping(items)) return;
+    const grouped = await DartCatalogJobs.run('groupWorks', [items], () => null,
+      { cacheKey: collection, previousInput: null, savedInput: items === received && revision === receivedRevision });
+    if (!Array.isArray(grouped)) return;
+    if (revision !== revisionOf(items)) continue;
+    if (!CatalogLogic.cacheGroupedWorks(items, grouped)) return;
+    const next = current();
+    if (next === items) return;
+    const changed = CatalogLogic.regroupChangedWorks(items, next);
+    if (changed) { CatalogLogic.cacheGroupedWorks(next, changed); return; }
+  }
+}
+
 async function refreshSavedWorks(collection, force = false) {
   const states = refreshSavedWorks.states ||= {};
   const state = states[collection] ||= { revision: 0 };
@@ -1548,10 +1591,35 @@ async function refreshSavedWorks(collection, force = false) {
       ? refreshSavedWorks(collection, true) : available;
   }
   const revision = state.revision;
+  // Nothing is on screen before the first publication. The worker then reads only
+  // what the first results need; grouping a large library takes much longer.
+  let evidence = null, preferences = null;
+  const first = state.loaded || typeof DartCatalogJobs === 'undefined' ? undefined : { onBytes: async bytes => {
+    await refreshSavedWorks.preferencesReady;
+    preferences = contentPreferences;
+    evidence = DartCatalogJobs.run('savedEvidence', [bytes, preferences, { ranking: collection === 'likes' }], () => null,
+      { cacheKey: collection, transfer: [bytes] });
+  } };
   state.pending = (async () => {
     try {
-      const response = await request(`/api/${collection}`);
+      const response = await request(`/api/${collection}`, first);
       const items = CatalogLogic.filterCatalogItems(response);
+      const known = await evidence;
+      if (known && items.length && revision === state.revision) {
+        const visible = CatalogLogic.adoptSavedEvidence(items, known);
+        if (visible && preferences === contentPreferences) curationContext.visible = { likes: items, preferences, items: visible };
+        setSavedWorks(collection, items);
+        state.serverRevision = response.savedRevision || '';
+        state.syncedRevision = state.revision;
+        state.grouping = groupSavedWorks(collection, items)
+          .catch(() => { /* These views then group their works themselves, as without a worker. */ })
+          .finally(() => {
+            const tab = currentTab(), waited = awaitsSavedGrouping(tab);
+            state.grouping = null;
+            if (waited && !awaitsSavedGrouping(tab)) { render(); startTab(tab); }
+          });
+        return true;
+      }
       if (revision === state.revision) {
         let grouped = null;
         if (items.length && typeof DartCatalogJobs !== 'undefined') {
@@ -5193,7 +5261,9 @@ async function toggleSavedWork(item, collection, likeOnly = false) {
         // Continuous enrichment must not starve an acknowledged save. After
         // three superseded analyses, publish a fresh delta synchronously without
         // seeding a stale cache; the ordinary shared grouping path remains valid.
-        if (!grouped && attempt < 3 && next.length && typeof DartCatalogJobs !== 'undefined') {
+        // The first grouping after the start takes this delta in by itself.
+        const underway = refreshSavedWorks.states?.[collection]?.grouping;
+        if (!grouped && !underway && attempt < 3 && next.length && typeof DartCatalogJobs !== 'undefined') {
           try { grouped = await DartCatalogJobs.run('groupWorks', [next], () => null,
             { cacheKey: collection, previousInput: previous }); }
           catch { /* Keep ordinary mutations available on hosts without the optional worker. */ }
@@ -5470,6 +5540,25 @@ const detailVideos = {
   }
 };
 
+// Shown while the saved library is still being read or grouped. Works must not
+// appear yet: it is unknown which are hidden, saved or already viewed. The frame
+// is no finished view: it takes no clicks and has no scroll position.
+function renderStartupFrame(tab) {
+  renderChrome();
+  const view = tab && { ...tab, items: [], errors: {}, searchPageStats: {}, loading: true };
+  const heading = tab && !['detail', 'profile'].includes(tab.kind)
+    ? `<h1${tabHasCatalogTitle(tab) ? ' data-no-i18n' : ''}>${escapeHtml(tab.title)}</h1>` : '';
+  const markup = !tab ? '' : tab.kind === 'home' ? renderHome(view) : tab.kind === 'search' ? renderSearch(view) :
+    `<div class="content">${heading}<section class="section">${skeletons(10)}</section></div>`;
+  render.frame = true;
+  main.dataset.tabId = '';
+  main.inert = true;
+  main.setAttribute('aria-busy', 'true');
+  if (renderStartupFrame.markup === markup) return;
+  main.innerHTML = renderStartupFrame.markup = markup;
+  globalThis.DartI18n?.translateTree(main);
+}
+
 function render() {
   tagPreviewController.instance?.reconcile();
   // Feed publications keep advancing behind the modal. Paint their newest
@@ -5477,6 +5566,13 @@ function render() {
   if (quickPreview.open) { quickPreviewRenderPending = true; return; }
   quickPreviewRenderPending = false;
   const tab = currentTab();
+  if (render.waiting?.(tab)) { renderStartupFrame(tab); return; }
+  if (render.frame) {
+    render.frame = false;
+    renderStartupFrame.markup = undefined;
+    main.inert = false;
+    main.removeAttribute('aria-busy');
+  }
   const sameTab = tab && main.dataset.tabId === String(tab.id);
   const scrollTop = sameTab
     ? main.scrollTop : tab?.scrollTop || 0;
@@ -9182,19 +9278,43 @@ globalThis.DartKeyboardScroll?.attach(document, {
   scope: currentTab
 });
 
+async function warmSavedEvidence() {
+  const idle = () => new Promise(resolve => typeof requestIdleCallback === 'function'
+    ? requestIdleCallback(() => resolve(), { timeout: 2000 }) : setTimeout(resolve, 0));
+  await idle();
+  let deadline = performance.now() + 5;
+  for (const item of likes) {
+    CatalogLogic.warmCuration(item);
+    if (performance.now() < deadline) continue;
+    await idle();
+    deadline = performance.now() + 5;
+  }
+}
+
 function bootstrapApplication() {
+  // The tabs and the frame of the page need only these three small answers.
+  const frame = [loadSettings(), refreshSavedWorks.preferencesReady = loadContentPreferences(), loadClientState()];
+  // Keep visibility and ranking inputs ready before any work is painted so
+  // hidden/saved works cannot flash in. A large library takes longest here.
+  const library = [refreshBookmarks(), refreshLikes(), refreshFollows(), loadRecommendationTagPreferences(),
+    loadViewedTokens(), artworkActionsController().load()];
   // Favorites-only data can arrive after the first tab; their controllers
-  // already publish into the affected screen. Keep visibility and ranking
-  // inputs ready before starting feeds so hidden/saved works cannot flash in.
+  // already publish into the affected screen.
   void Promise.allSettled([loadFavoriteTags(), favoritesController().loadArtworks(), favoriteGroupsController().load()]);
-  return Promise.allSettled([refreshBookmarks(), refreshLikes(), refreshFollows(), loadSettings(),
-    loadContentPreferences(), loadClientState(), loadRecommendationTagPreferences(),
-    loadViewedTokens(), artworkActionsController().load()]).then(() => {
-    const savedHistory = [recent, likes, bookmarks];
-    backfillSavedViewHistory.active = true;
+  return Promise.allSettled(frame).then(() => {
+    const savedRecent = recent;
+    render.waiting = () => true;
     if (!restoreSession()) createTab('home', 'Главная');
+    return Promise.allSettled(library).then(() => savedRecent);
+  }).then(savedRecent => {
+    const savedHistory = [savedRecent, likes, bookmarks];
+    backfillSavedViewHistory.active = true;
+    render.waiting = awaitsSavedGrouping;
+    render();
+    startTab(currentTab());
     requestAnimationFrame(() => {
-      void backfillSavedViewHistory(savedHistory).finally(() => { backfillSavedViewHistory.active = false; });
+      void backfillSavedViewHistory(savedHistory).finally(() => { backfillSavedViewHistory.active = false; })
+        .then(warmSavedEvidence);
     });
   });
 }

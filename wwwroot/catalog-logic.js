@@ -4,7 +4,7 @@
   const supportedSources = Object.freeze(['danbooru', 'gelbooru', 'rule34', 'sankaku']);
   const ordinaryRatings = Object.freeze(['g', 'general', 's', 'sensitive', 'safe', 'sfw']);
 
-  const attributionCache = new WeakMap(), sampleCache = new WeakMap(), contentCache = new WeakMap();
+  const attributionCache = new WeakMap(), sampleCache = new WeakMap();
   const mediaTypeCache = new WeakMap();
   const mediaTypeFields = ['images', 'thumbnail'];
   const visualCreatorKey = Symbol('visualCreator');
@@ -13,7 +13,6 @@
     'participants', 'uploaderId', 'uploaderName', 'originalUrl'];
   const sampleFields = [...attributionFields, 'visualSamples', 'visualHash', 'visualPHash',
     'visualAspectRatio', 'visualLayout', 'tags', 'characterTags', 'published'];
-  const contentFields = [...attributionFields, 'tags', 'allTags', 'followedArtistTag'];
   const tasteCache = new WeakMap(), relatedCache = new WeakMap();
   const tasteFields = [...attributionFields, 'tags', 'allTags', 'characterTags', 'copyrightTags'];
   function derived(cache, item, fields, compute) {
@@ -132,12 +131,19 @@
     'female focus', 'male focus', 'legwear', 'flat chest'
   ]);
 
+  const broadTags = new Map();
   function isBroadRecommendationTag(tag) {
-    const normalized = normalizeTag(tag);
-    return broadRecommendationTags.has(normalized) ||
+    const normalized = normalizeTag(tag), known = broadTags.get(normalized);
+    if (known !== undefined) return known;
+    const broad = broadRecommendationTags.has(normalized) ||
       /^(?:(?:very|extremely|absolutely|incredibly|ridiculously|ultra) )*(?:lowres|highres|absurdres|(?:low|high|absurd|huge|original|full) resolution)$/.test(normalized) ||
       /^(?:(?:very|extremely|ultra|large|huge|massive|small|medium|high|low) )*(?:filesize|file size)$/.test(normalized) ||
       /^(?:black|brown|blonde|red|blue|green|grey|gray|white|pink|purple|silver|orange|yellow|golden|multicolored) (?:hair|eyes)$/.test(normalized);
+    if (normalized.length <= 512) {
+      if (broadTags.size >= 32768) broadTags.clear();
+      broadTags.set(normalized, broad);
+    }
+    return broad;
   }
 
   function normalizeSearch(input) {
@@ -917,7 +923,7 @@
       invalidate(groupedOrigins.get(item), whole);
       groupingEvidenceCache.delete(item);
       identityCache.delete(item);
-      attributionCache.delete(item); sampleCache.delete(item); contentCache.delete(item); mediaTypeCache.delete(item);
+      attributionCache.delete(item); sampleCache.delete(item); mediaTypeCache.delete(item);
     }
   }
   function mergeVisualCandidates(samples, join) {
@@ -1240,7 +1246,7 @@
       const usablePreview = item => item.thumbnail && !signedMediaExpired(item.thumbnail);
       const thumbnail = (usablePreview(preferred) ? preferred : members.find(usablePreview))?.thumbnail ||
         preferred.thumbnail || members.find(item => item.thumbnail)?.thumbnail || '';
-      return { ...preferred, thumbnail, images, imageRecords, allTags: [...allTags], groupCount: count,
+      const row = { ...preferred, thumbnail, images, imageRecords, allTags: [...allTags], groupCount: count,
         characterTags, copyrightTags, title: titleFromCharacters(preferred.title, characterTags),
         participants, creatorTag: creator?.follow.artistId || '',
         creatorName: creator?.name || (participants.length ? '' : preferred.creatorName || ''),
@@ -1250,6 +1256,10 @@
         groupMembers: complete && members.length > 1 ? members.map(item => ({ ...item,
           memberKeys: [item.key], identityKeys: [], groupMembers: [], groupingVersion: 0 })) : [],
         rating: explicit ? 'e' : questionable ? 'q' : preferred.rating };
+      // Every key, file and publication of the row comes from its works, so
+      // their identities are complete. Do not hash each media address again.
+      identityCache.set(row, { values: identityValues(row), result: row.identityKeys });
+      return row;
     });
   }
 
@@ -1322,6 +1332,7 @@
       previous.filter(item => !after.has(item)));
   }
 
+  const hasGrouping = items => !!exactGrouping(items);
   function exactGrouping(items) {
     const grouped = groupedCache.get(items), batch = groupingBatches.get(items);
     // Reuse only an exact grouping of this collection. Learned metadata
@@ -1602,7 +1613,8 @@
     if (retain) {
       // Start over when full: finding a victim per tag gets slower with every
       // eviction, and a pass over more tags than fit misses either way.
-      if (normalizedFilterTags.size >= 4096) normalizedFilterTags.clear();
+      // A personal library alone uses some 25000 different tags.
+      if (normalizedFilterTags.size >= 32768) normalizedFilterTags.clear();
       normalizedFilterTags.set(tag, normalized);
     }
     return normalized;
@@ -1613,39 +1625,28 @@
       .filter(tag => tag && tag.length <= 100))].slice(0, 1000);
   }
 
+  const normalizedAuthorIds = new Map();
+  function normalizeAuthorId(value) {
+    const text = typeof value === 'string' ? value : String(value || ''), cached = normalizedAuthorIds.get(text);
+    if (cached !== undefined) return cached;
+    const id = text.normalize('NFKC').toLowerCase().trim().replace(/\s+/g, '_');
+    // Every tag of a work is compared as a possible artist. Same bounds as the tags.
+    if (text.length <= 200) {
+      if (normalizedAuthorIds.size >= 32768) normalizedAuthorIds.clear();
+      normalizedAuthorIds.set(text, id);
+    }
+    return id;
+  }
   function hiddenAuthorKey(author) {
     const source = author?.source;
-    const id = String(author?.artistId || '').normalize('NFKC').toLowerCase().trim().replace(/\s+/g, '_');
+    const id = normalizeAuthorId(author?.artistId);
     return (source === 'artist' || supportedSources.includes(source)) && id && id.length <= 100
       ? `${source}:${id}` : '';
   }
 
-  function isAuthorHidden(item, preferences = {}) {
-    const hidden = preferences.hiddenAuthorSet || new Set((preferences.hiddenAuthors || []).map(hiddenAuthorKey).filter(Boolean));
-    if (!hidden.size) return false;
-    const authors = contentEvidence(item).authors;
-    for (const key of hidden) if (authors.has(key)) return true;
-    // Mirrors keep their own uploader identity. Read nested provenance directly
-    // so a corrected member cannot leave a previously cached group visible.
-    for (const member of item?.groupMembers || [])
-      if (hidden.has(uploaderAuthorKey(member))) return true;
-    return false;
-  }
   function uploaderAuthorKey(item) {
     return hiddenAuthorKey({ source: item?.source,
       artistId: item?.uploaderId || (item?.source !== 'danbooru' ? item?.artistId : '') });
-  }
-
-  function contentEvidence(item) {
-    return derived(contentCache, item, contentFields, () => {
-      const rawTags = [...new Set([...(item?.tags || []), ...(item?.allTags || [])])];
-      const tags = [...new Set(rawTags.map(normalizeFilterTag).filter(Boolean))];
-      const artists = [...new Set([...workParticipants(item).map(person => person.tag), item?.followedArtistTag,
-        ...rawTags])];
-      return { tags, authors: new Set([...artists.map(artistId =>
-        hiddenAuthorKey({ source: 'artist', artistId })),
-        uploaderAuthorKey(item)].filter(Boolean)) };
-    });
   }
 
   function artworkTagKind(item, tag) {
@@ -1740,29 +1741,39 @@
     return blocked;
   }
 
-  function isWorkHidden(item, preferences = {}) {
-    if (isAuthorHidden(item, preferences)) return true;
-    const aiMode = preferences.aiMode || 'all';
-    const blocked = preferences.excludedTagSet || excludedContentTags(preferences.excludedTags);
-    const hideFurry = preferences.hideFurry === true;
-    if (aiMode === 'all' && !blocked.size && !hideFurry) return false;
-    const tags = contentEvidence(item).tags;
-    return tags.some(tag => blocked.has(tag) || hideFurry && furryTags.has(tag) ||
+  // Filters compiled for any number of works. Thousands of them repeat the same
+  // tags, so each different tag gets one verdict instead of one per work.
+  function contentRules(preferences) {
+    const aiMode = preferences?.aiMode || 'all', hideFurry = preferences?.hideFurry === true;
+    const blocked = excludedContentTags(preferences?.excludedTags);
+    const authors = new Set((preferences?.hiddenAuthors || []).map(hiddenAuthorKey).filter(Boolean));
+    const filtersTags = aiMode !== 'all' || hideFurry || blocked.size > 0, verdicts = new Map();
+    const hidesArtist = artistId => authors.size > 0 && authors.has(hiddenAuthorKey({ source: 'artist', artistId }));
+    const hidesContent = tag => blocked.has(tag) || hideFurry && furryTags.has(tag) ||
       aiMode !== 'all' && matchesMarker(tag, generatedTags) ||
-      aiMode === 'generated-and-assisted' && matchesMarker(tag, assistedTags));
+      aiMode === 'generated-and-assisted' && matchesMarker(tag, assistedTags);
+    return { authors, hidesArtist, active: filtersTags || authors.size > 0, hidesTag(tag) {
+      let verdict = verdicts.get(tag);
+      if (verdict === undefined) verdicts.set(tag, verdict = hidesArtist(tag) ||
+        filtersTags && hidesContent(normalizeFilterTag(tag)));
+      return verdict;
+    } };
   }
+  function hiddenByRules(item, rules) {
+    if (!rules.active) return false;
+    if ((item?.tags || []).some(rules.hidesTag) || (item?.allTags || []).some(rules.hidesTag)) return true;
+    // Mirrors keep their own uploader identity. Read nested provenance directly
+    // so a corrected member cannot leave a previously cached group visible.
+    return rules.authors.size > 0 && (workParticipants(item).some(person => rules.hidesArtist(person.tag)) ||
+      rules.hidesArtist(item?.followedArtistTag) ||
+      [item, ...(item?.groupMembers || [])].some(member => rules.authors.has(uploaderAuthorKey(member))));
+  }
+  const isWorkHidden = (item, preferences = {}) => hiddenByRules(item, contentRules(preferences));
 
   function filterWorks(items, preferences) {
     if (!items?.length) return items || [];
-    if ((!preferences?.aiMode || preferences.aiMode === 'all') &&
-        preferences?.hideFurry !== true && !preferences?.excludedTags?.length &&
-        !preferences?.hiddenAuthors?.length) return items;
-    const compiled = { ...preferences,
-      excludedTagSet: excludedContentTags(preferences?.excludedTags),
-      hiddenAuthorSet: new Set((preferences?.hiddenAuthors || []).map(hiddenAuthorKey).filter(Boolean)) };
-    if (compiled.aiMode === 'all' && compiled.hideFurry !== true &&
-        !compiled.excludedTagSet.size && !compiled.hiddenAuthorSet.size) return items;
-    return items.filter(item => !isWorkHidden(item, compiled));
+    const rules = contentRules(preferences);
+    return rules.active ? items.filter(item => !hiddenByRules(item, rules)) : items;
   }
 
   function sourceProvenance(item) {
@@ -1817,18 +1828,37 @@
     return spellings;
   }
 
-  function meaningfulTags(tags) {
-    return [...new Set((tags || []).map(normalizeTag))]
-      .filter(tag => tag.length >= 3 && !genericTags.has(tag) &&
-        !/^\d+(?:girls?|boys?)$/.test(tag) && !/^\d+$/.test(tag));
-  }
+  // The same tags return on thousands of works, so each is judged once.
+  // An unusable tag is remembered as an empty one.
+  const sharedTags = accepts => {
+    const known = new Map();
+    return tag => {
+      const text = String(tag || ''), cached = known.get(text);
+      if (cached !== undefined) return cached;
+      const normalized = normalizeTag(text), result = accepts(normalized) ? normalized : '';
+      if (text.length <= 512) {
+        if (known.size >= 32768) known.clear();
+        known.set(text, result);
+      }
+      return result;
+    };
+  };
+  const meaningfulTag = sharedTags(tag => tag.length >= 3 && !genericTags.has(tag) &&
+    !/^\d+(?:girls?|boys?)$/.test(tag) && !/^\d+$/.test(tag));
+  const subjectTag = sharedTags(tag => meaningfulTag(tag) &&
+    !/^(?:.* commentary|commission|translated|translation request|tagme|artist name|signature|watermark)$/.test(tag));
+  const distinctTags = (tags, read) => {
+    const result = new Set(tags.map(read));
+    result.delete('');
+    return [...result];
+  };
+  const meaningfulTags = tags => distinctTags(tags || [], meaningfulTag);
 
   function relatedQueries(item) {
     const raw = artworkTags(item);
     const authors = new Set([...workParticipants(item).flatMap(person => [person.tag, person.name]),
       item.creatorTag, item.creatorName].filter(Boolean).map(normalizeTag));
-    const tags = meaningfulTags(raw).filter(tag => !authors.has(tag) &&
-      !/^(?:.* commentary|commission|translated|translation request|tagme|artist name|signature|watermark)$/.test(tag));
+    const tags = distinctTags(raw, subjectTag).filter(tag => !authors.has(tag));
     const title = normalizeTag(item.title);
     const titleMatch = tags.find(tag => title.split(/[^\p{L}\p{N}]+/u).includes(tag));
     const related = normalizeTag(item.relatedQuery);
@@ -1961,10 +1991,9 @@
       ...(item?.characterTags || []), ...(item?.copyrightTags || [])];
   }
 
-  function recommendationWorkTags(item, raw = recommendationRawTags(item)) {
+  function recommendationWorkTags(item, raw = recommendationRawTags(item), read = subjectTag) {
     const authors = new Set(workParticipants(item).map(person => normalizeTag(person.tag)));
-    return meaningfulTags(raw).filter(tag => !authors.has(tag) &&
-      !/^(?:.* commentary|commission|translated|translation request|tagme|artist name|signature|watermark)$/.test(tag));
+    return distinctTags(raw, read).filter(tag => !authors.has(tag));
   }
 
   function recommendationAuthor(item) {
@@ -2418,6 +2447,12 @@
   }
 
   const curationTasteProfiles = new WeakMap();
+  const tasteTag = sharedTags(tag => subjectTag(tag) && !isBroadRecommendationTag(tag));
+  function tasteEvidence(item) {
+    return derived(tasteCache, item, tasteFields, () => ({
+      author: recommendationAuthor(item) || item.key,
+      tags: recommendationWorkTags(item, recommendationRawTags(item), tasteTag) }));
+  }
   function curationTasteWeights(liked) {
     const cached = curationTasteProfiles.get(liked);
     if (cached) return cached;
@@ -2431,9 +2466,7 @@
       // factor needs tag counts, not the full query/character/combination profile
       // or another visual grouping pass over the personal library. Each like
       // publishes a new collection; only its new work has to be read.
-      const { author, tags: own } = derived(tasteCache, item, tasteFields, () => ({
-        author: recommendationAuthor(item) || item.key,
-        tags: recommendationWorkTags(item).filter(tag => !isBroadRecommendationTag(tag)) }));
+      const { author, tags: own } = tasteEvidence(item);
       for (const tag of own) {
         if (!tags.has(tag)) tags.set(tag, new Map());
         const authors = tags.get(tag);
@@ -2448,6 +2481,38 @@
     curationTasteProfiles.set(liked, weights);
     return weights;
   }
+
+  // What the first screen needs from a saved library: which works are saved,
+  // which of them are hidden and what the person likes. None of it needs the
+  // grouping, which takes much longer. The worker answers, the page adopts it.
+  function savedEvidence(items, preferences = {}, { ranking = true } = {}) {
+    const identities = items.map(itemIdentities);
+    if (!ranking) return { identities, hidden: null, taste: null };
+    const visible = filterWorks(items, preferences), shown = new Set(visible), hidden = [];
+    if (visible.length !== items.length)
+      items.forEach((item, index) => { if (!shown.has(item)) hidden.push(index); });
+    const curation = normalizeCurationPreferences(preferences.curation);
+    return { identities, hidden, taste: curation.enabled && curation.personal ? curationTasteWeights(visible) : null };
+  }
+  // Returns the visible works of the library, or null when that is not known.
+  function adoptSavedEvidence(items, evidence) {
+    const { identities, hidden, taste } = evidence || {};
+    if (!Array.isArray(items) || !Array.isArray(identities) || identities.length !== items.length ||
+        !identities.every(Array.isArray) || taste && Object.prototype.toString.call(taste) !== '[object Map]' ||
+        hidden && !(Array.isArray(hidden) && hidden.every(index => Number.isInteger(index) && index >= 0 && index < items.length)))
+      return null;
+    items.forEach((item, index) => {
+      if (!identityCache.has(item)) identityCache.set(item, { values: identityValues(item), result: identities[index] });
+    });
+    if (!hidden) return null;
+    const excluded = new Set(hidden), visible = hidden.length ? items.filter((_, index) => !excluded.has(index)) : items;
+    if (taste) curationTasteProfiles.set(visible, taste);
+    return visible;
+  }
+
+  // The next like weighs the library again. Its works are read once beforehand,
+  // so that only the new one is left to read.
+  function warmCuration(item) { tasteEvidence(item); }
 
   function curationBoosts(items, value, context = {}) {
     const preferences = normalizeCurationPreferences(value);
@@ -2812,12 +2877,12 @@
   const api = { normalizeSearch, favoriteTagFromQuery, completeTag, advanceSearchSources,
     rememberSearchPageStats, searchResultCounts,
     workHistoryTokens, hideViewedWorks, sameWork,
-    removeNavigationEntry, groupWorks, cacheGroupedWorks, listSnapshot, listPatch, applyListPatch, adoptGroupedIdentities, mergeGroupedWorks, regroupChangedWorks,
+    removeNavigationEntry, groupWorks, hasGrouping, cacheGroupedWorks, listSnapshot, listPatch, applyListPatch, adoptGroupedIdentities, savedEvidence, adoptSavedEvidence, warmCuration, mergeGroupedWorks, regroupChangedWorks,
     groupingRevision, groupingEvidenceVersion, groupingEvidenceSnapshot, restoreGroupingEvidence, invalidateGrouping, refineGrouping,
     needsGroupRepair, repairLegacyGroup, replaceRepairedGroups,
     workAttribution, creatorProfileRef, participantRole, participantRoleLabel, workParticipants,
     artworkTags, artworkTagKind, artworkTagText,
-    normalizeExcludedTags, hiddenAuthorKey, isAuthorHidden, isWorkHidden, filterWorks,
+    normalizeExcludedTags, hiddenAuthorKey, isWorkHidden, filterWorks,
     sourceProvenance, workSources, mergeWorkMetadata, mergeDetailPages, artworkMedia, videoMimeType, previewMedia,
     mediaCacheKey, signedMediaExpired, renewWorkMedia, hydrateWorkMedia, needsVisualFingerprint, perceptualImageHash,
     supportedSources, filterCatalogItems, catalogSort, normalizeSearchMedia, artworkFeedMedia, matchesSearchMedia, filterSearchMedia,

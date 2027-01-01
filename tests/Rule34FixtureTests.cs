@@ -31,6 +31,7 @@ SavedWorksFixtureTests.Run();
 LocalDocumentCacheFixtureTests.Run();
 UnreadableCredentialsFixtureTests.Run();
 DurableWriteFixtureTests.Run();
+StartupLibraryFixtureTests.Run();
 FavoritesFixtureTests.Run();
 ArtworkActionsFixtureTests.Run();
 FavoriteGroupsFixtureTests.Run();

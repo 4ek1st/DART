@@ -5,6 +5,20 @@ try {
 
 let recommendationProfile = null;
 const groupedReplies = new Map(), followReplies = new Map(), followInputs = new Map();
+// Libraries read for the first screen, until their grouping has used them.
+const savedInputs = new Map(), partSize = 500;
+function readSavedInput(key, id, bytes) {
+  const items = CatalogLogic.filterCatalogItems(JSON.parse(new TextDecoder().decode(bytes)));
+  if (key) savedInputs.set(key, { id, items });
+  return items;
+}
+function takeSavedInput(key, id) {
+  const saved = savedInputs.get(key);
+  savedInputs.delete(key);
+  if (id === undefined) return null;
+  if (saved?.id !== id) throw new Error('Saved library is unavailable');
+  return saved.items;
+}
 function patchedProfile(data) {
   if (recommendationProfile?.id !== data.baseProfileId) throw new Error('Recommendation profile is unavailable');
   const previous = recommendationProfile.liked, liked = CatalogLogic.applyListPatch(previous, data.profilePatch);
@@ -52,8 +66,10 @@ self.addEventListener('message', ({ data }) => {
         throw new Error('Recommendation profile is unavailable');
       args = [recommendationProfile.liked, ...args.slice(1)];
     }
+    if (data.operation === 'savedEvidence') args = [readSavedInput(data.savedKey, data.id, args[0]), ...args.slice(1)];
+    else if (groupingKey && !following) args = [takeSavedInput(groupingKey, data.savedInput) || args[0], ...args.slice(1)];
     if (data.followInput) args = [patchedFollowGroups(data.followInput), ...args.slice(1)];
-    const mergesRecommendations = !['followFeed', 'groupWorks', 'workAnalysis'].includes(data.operation);
+    const mergesRecommendations = !['followFeed', 'groupWorks', 'workAnalysis', 'savedEvidence'].includes(data.operation);
     const groupingBase = groupingKey && cache.get(groupingKey);
     const matchedBase = groupingBase && groupingBase.id === data.baseReplyId ? groupingBase : null;
     // Recommendation merges use their existing sent prefix. Saved grouping
@@ -63,6 +79,7 @@ self.addEventListener('message', ({ data }) => {
     let value;
     if (following) value = CatalogLogic.groupFollowFeed(...args);
     else if (data.operation === 'groupWorks') value = CatalogLogic.groupWorks(...args);
+    else if (data.operation === 'savedEvidence') value = CatalogLogic.savedEvidence(...args);
     else if (data.operation === 'workAnalysis') {
       const [liked, preferences = {}, background = [], options = {}] = args;
       value = { tags: CatalogLogic.recommendationTags(liked, 6),
@@ -98,7 +115,17 @@ self.addEventListener('message', ({ data }) => {
     } catch { /* Optional warm metadata must not disable the complete result. */ }
     if (following) value = { items: rows, newKeys: value.newKeys };
     else if (complete) value = rows;
-    self.postMessage({ id: data.id, value, ...(reusedPrefix.length ? { reusedPrefix } : {}),
+    let parts;
+    if (data.operation === 'groupWorks' && rows.length > 2 * partSize) {
+      // Reading one answer with a whole library stops the page for a quarter of
+      // a second. It reads these parts one by one between its other work.
+      parts = 0;
+      for (let from = 0; from < rows.length; from += partSize, parts++)
+        self.postMessage({ id: data.id, part: rows.slice(from, from + partSize), ...(groupingEvidence
+          ? { evidence: groupingEvidence.rows.slice(from, from + partSize) } : {}) });
+      value = null; if (groupingEvidence) groupingEvidence = { ...groupingEvidence, rows: [] };
+    }
+    self.postMessage({ id: data.id, value, ...(parts === undefined ? {} : { parts }), ...(reusedPrefix.length ? { reusedPrefix } : {}),
       ...(groupingEvidence ? { groupingEvidence } : {}),
       ...(groupingKey ? { groupingCacheKey: groupingKey } : {}),
       ...(matchedBase && reusedPrefix.length ? { baseReplyId: matchedBase.id } : {}) });

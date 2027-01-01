@@ -23,7 +23,7 @@ test('repeated filter tags reuse pure normalization, including an empty result',
 
 test('filter tag memoization is bounded and oversized input is not retained', () => {
   const { logic, calls } = load();
-  const tags = Array.from({ length: 4097 }, (_, index) => `neutral_${index}`);
+  const tags = Array.from({ length: 32769 }, (_, index) => `neutral_${index}`);
   logic.normalizeExcludedTags(tags);
   const initial = calls();
   logic.normalizeExcludedTags([tags.at(-1)]);

@@ -7,16 +7,36 @@ namespace ArtCatalog;
 // DART never continues with an empty library, which could replace the damaged one.
 internal static class StartupProblem
 {
-    internal static LocalStore? Open(string? dataDirectory, Action<string> report)
+    internal static LocalStore? Open(string? dataDirectory, Action<string> report, bool deferLibrary = false)
     {
-        try { return new LocalStore(dataDirectory); }
-        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
-            InvalidOperationException or JsonException)
+        try { return new LocalStore(dataDirectory, deferLibrary); }
+        catch (Exception error) when (IsProfileProblem(error))
         {
             report(Describe(error, dataDirectory));
             return null;
         }
     }
+
+    // The window is open while a deferred library is read. False when DART must stop.
+    internal static async Task<bool> LibraryAvailable(Task opening, string? dataDirectory, Action<string> report)
+    {
+        try { await opening; return true; }
+        catch (Exception error) when (IsProfileProblem(error))
+        {
+            report(Describe(error, dataDirectory));
+            return false;
+        }
+    }
+
+    internal static void StopWithoutLibrary(Form window, Task opening, string? dataDirectory, Action<string> report) =>
+        window.Shown += async (_, _) =>
+        {
+            // Hidden first: without the library this window has nothing true to show.
+            if (!await LibraryAvailable(opening, dataDirectory, message => { window.Hide(); report(message); })) Application.Exit();
+        };
+
+    private static bool IsProfileProblem(Exception error) => error is IOException or InvalidDataException or UnauthorizedAccessException or
+        InvalidOperationException or JsonException;
 
     // Null when DART must not start: another window has the profile, or the profile is unavailable.
     internal static SingleInstance? Acquire(string? dataDirectory, Action<string> report, TimeSpan? limit = null)

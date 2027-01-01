@@ -36,8 +36,11 @@ internal static class Program
         LocalPort.Listen(builder.WebHost, serverOnly ? 0 : LocalPort.Read(profile));
         // A page whose domain is re-pointed to this computer must not pass as DART's own page.
         builder.Configuration["AllowedHosts"] = "127.0.0.1";
-        var store = serverOnly ? new LocalStore(dataDirectory) : StartupProblem.Open(dataDirectory, ReportProblem);
+        var store = serverOnly ? new LocalStore(dataDirectory) : StartupProblem.Open(dataDirectory, ReportProblem, deferLibrary: true);
         if (store is null) return;
+        // A large library takes longer to read than the server and the window take
+        // to open. Requests for it wait until it is there.
+        var library = serverOnly ? Task.CompletedTask : Task.Run(store.OpenLibrary);
         var captureProtection = new ScreenCaptureProtection(store);
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton(captureProtection);
@@ -547,6 +550,7 @@ internal static class Program
             ApplicationConfiguration.Initialize();
             ArtCatalog.Updates.ShortcutIcons.Refresh(installationRoot, Environment.ProcessPath);
             var form = new CatalogForm(address, captureProtection, language: store.GetContentPreferences().Language);
+            StartupProblem.StopWithoutLibrary(form, library, dataDirectory, ReportProblem);
             instance!.Listen(form.BringForward);
             _ = Task.Run(app.Services.GetRequiredService<ArtCatalog.Updates.UpdateService>().CleanStaging);
             Application.Run(form);

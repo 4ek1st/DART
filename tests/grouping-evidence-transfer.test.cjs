@@ -49,7 +49,7 @@ function bridge({ evidence = true, workers = true } = {}) {
 test('first saved-viewer detail uses worker-owned evidence without rehashing all 4690 cold saved works', async t => {
   const f = bridge(), input = Array.from({ length: 4690 }, (_, i) => work(i + 1));
   const previous = await f.group(input);
-  assert(f.replies[0].groupingEvidence);
+  assert(f.replies.at(-1).groupingEvidence);
   assert(f.background.shaCalls > 0, 'Worker evidence must derive the actual media identities');
   f.ui.shaCalls = 0;
   const changed = { ...previous[3], title: 'Learned title', tags: [...previous[3].tags, 'learned_detail'] };

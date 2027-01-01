@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace ArtCatalog;
 
@@ -19,6 +20,7 @@ internal sealed class SavedWorksStore
     private readonly string directory;
     private readonly string path;
     private readonly string lockPath;
+    private bool opened;
     private JsonObject? cachedState;
     private (long Length, long Modified, long Created) cachedStamp;
     private string revision = Guid.NewGuid().ToString("N");
@@ -34,15 +36,23 @@ internal sealed class SavedWorksStore
     private sealed record IdentityIndex(JsonArray Items, Func<JsonObject, IEnumerable<string>> Tokens,
         Dictionary<string, HashSet<string>> Keys);
 
-    public SavedWorksStore(string directory)
+    public SavedWorksStore(string directory) : this(directory, deferred: false) { }
+
+    // A deferred library is read by Open or by the first request, whichever comes
+    // first. Later requests wait for it: an unread library is never an empty one.
+    internal SavedWorksStore(string directory, bool deferred)
     {
         this.directory = directory;
         path = Path.Combine(directory, "saved-works-v1.json");
         // Older DART versions use this lock for the migration source.
         lockPath = Path.Combine(directory, "bookmarks-v4.lock");
+        if (!deferred) Open();
+    }
+
+    internal void Open()
+    {
         using var fileLock = AcquireLock();
-        if (File.Exists(path) || File.Exists(path + ".bak")) _ = Read();
-        else MigrateBookmarks();
+        _ = Read();
     }
 
     public List<CatalogItem> Get(string collection) => GetSnapshot(collection).Items;
@@ -62,10 +72,31 @@ internal sealed class SavedWorksStore
         var items = (JsonArray)Read()[collection]!;
         // API data keeps the CatalogItem allowlist; unknown persisted fields
         // remain on disk, and never escape through a new raw JSON endpoint.
-        var bytes = responseSnapshots.GetValue(items, values => JsonSerializer.SerializeToUtf8Bytes(
+        var bytes = responseSnapshots.GetValue(items, values => SerializeList(
             values.OfType<JsonObject>().Select(Record).Select(record => record.Item)
-                .Where(item => CatalogState.IsSupported(item.Source)), ApiJson));
+                .Where(item => CatalogState.IsSupported(item.Source)).ToArray()));
         return new(bytes, revision);
+    }
+
+    // The same bytes as one serialized list. Every part is a list of its own, and
+    // their contents are joined in order.
+    private static byte[] SerializeList(CatalogItem[] items)
+    {
+        const int size = 256;
+        if (items.Length <= size) return JsonSerializer.SerializeToUtf8Bytes(items, ApiJson);
+        var parts = new byte[(items.Length + size - 1) / size][];
+        Parallel.For(0, parts.Length, part => parts[part] = JsonSerializer.SerializeToUtf8Bytes(
+            new ArraySegment<CatalogItem>(items, part * size, Math.Min(size, items.Length - part * size)), ApiJson));
+        var list = new byte[parts.Sum(part => part.Length - 1) + 1];
+        var position = 0;
+        foreach (var part in parts)
+        {
+            list[position] = (byte)(position == 0 ? '[' : ',');
+            part.AsSpan(1, part.Length - 2).CopyTo(list.AsSpan(position + 1));
+            position += part.Length - 1;
+        }
+        list[position] = (byte)']';
+        return list;
     }
 
     internal List<string> FindMatchingKeys(string collection, IReadOnlySet<string> tokens,
@@ -374,6 +405,11 @@ internal sealed class SavedWorksStore
 
     private JsonObject Read()
     {
+        if (!opened)
+        {
+            if (!File.Exists(path) && !File.Exists(path + ".bak")) MigrateBookmarks();
+            opened = true;
+        }
         if (cachedState is not null && File.Exists(path) && Stamp() == cachedStamp) return cachedState;
         foreach (var candidate in new[] { path, path + ".bak" })
         {
@@ -381,13 +417,15 @@ internal sealed class SavedWorksStore
             try
             {
                 var bytes = File.ReadAllBytes(candidate);
+                // The records come from the same bytes as the tree, so both are read at once.
+                var reading = Task.Run(() => ReadRecords(bytes));
                 var state = JsonNode.Parse(bytes) as JsonObject;
                 if (state?["schemaVersion"]?.GetValue<int>() != 1 ||
                     state["likes"] is not JsonArray likes || state["bookmarks"] is not JsonArray bookmarks)
                     throw new JsonException();
-                ValidateItems(likes);
-                ValidateItems(bookmarks);
-                CacheRecordJson(state, bytes);
+                var records = reading.GetAwaiter().GetResult();
+                RememberRecords(likes, records.Likes);
+                RememberRecords(bookmarks, records.Bookmarks);
                 if (candidate != path)
                 {
                     if (File.Exists(path)) File.Copy(path, path + ".corrupt-" + Guid.NewGuid().ToString("N"));
@@ -456,28 +494,51 @@ internal sealed class SavedWorksStore
     private RecordSnapshot Record(JsonObject item) => recordSnapshots.GetValue(item, value => new(
         value.Deserialize<CatalogItem>(Json) ?? throw new JsonException()));
 
-    private void CacheRecordJson(JsonObject state, byte[] bytes)
+    // Keeps exact, already validated UTF-8 record slices. Neither the start nor
+    // the first like may serialize the entire library to get them.
+    private static (RecordSnapshot[] Likes, RecordSnapshot[] Bookmarks) ReadRecords(byte[] bytes)
     {
-        // Reuse exact, already validated UTF-8 record slices. Building this
-        // cache must not serialize the entire library on startup or first like.
+        List<(int Start, int Length)> likes = [], bookmarks = [];
         var reader = new Utf8JsonReader(bytes);
-        reader.Read();
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new JsonException();
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
-            var collection = reader.ValueTextEquals("likes") ? "likes" :
-                reader.ValueTextEquals("bookmarks") ? "bookmarks" : null;
+            var slices = reader.ValueTextEquals("likes") ? likes : reader.ValueTextEquals("bookmarks") ? bookmarks : null;
             reader.Read();
-            if (collection is null) { reader.Skip(); continue; }
-            var items = (JsonArray)state[collection]!;
-            var index = 0;
+            if (slices is null) { reader.Skip(); continue; }
+            if (reader.TokenType != JsonTokenType.StartArray) throw new JsonException();
             while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
             {
+                if (reader.TokenType != JsonTokenType.StartObject) throw new JsonException();
                 var start = checked((int)reader.TokenStartIndex);
                 reader.Skip();
-                var end = checked((int)reader.BytesConsumed);
-                Record((JsonObject)items[index++]!).Json = bytes.AsMemory(start, end - start);
+                slices.Add((start, checked((int)reader.BytesConsumed) - start));
             }
         }
+        return (Deserialize(likes), Deserialize(bookmarks));
+
+        RecordSnapshot[] Deserialize(List<(int Start, int Length)> slices)
+        {
+            var records = new RecordSnapshot[slices.Count];
+            try
+            {
+                Parallel.For(0, records.Length, index =>
+                {
+                    var json = bytes.AsMemory(slices[index].Start, slices[index].Length);
+                    records[index] = new(JsonSerializer.Deserialize<CatalogItem>(json.Span, Json) ?? throw new JsonException()) { Json = json };
+                });
+            }
+            // One damaged record must lead to the backup like damage anywhere else.
+            catch (AggregateException error) { ExceptionDispatchInfo.Throw(error.InnerExceptions[0]); }
+            return records;
+        }
+    }
+
+    private void RememberRecords(JsonArray items, RecordSnapshot[] records)
+    {
+        if (items.Count != records.Length) throw new JsonException();
+        for (var index = 0; index < records.Length; index++)
+            recordSnapshots.Add(items[index] as JsonObject ?? throw new JsonException(), records[index]);
     }
 
     private JsonObject CloneState(JsonObject state)
